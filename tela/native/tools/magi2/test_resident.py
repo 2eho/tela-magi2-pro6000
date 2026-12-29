@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 ROOT = Path(__file__).resolve().parent
 
@@ -227,7 +227,7 @@ class Launcher(TemporaryCase):
             }
             (d / "manifest.json").write_text(json.dumps(meta))
 
-    def launch(self, *flags):
+    def launch(self, *flags: str | Path) -> subprocess.CompletedProcess[str]:
         m = self.a / "manifest.json"
         return subprocess.run(
             [
@@ -361,17 +361,20 @@ class Launcher(TemporaryCase):
         tuned = self.launch("--preset", "speed-96g", *flags)
         self.assertEqual(base.returncode, 0, base.stderr)
         self.assertEqual(tuned.returncode, 0, tuned.stderr)
-        expected = json.loads(base.stdout)
-        self.assertNotIn("TELA_MAGI2_LOOKAHEAD_HEADS", expected["sampler"])
-        self.assertEqual(expected["sampler"]["TELA_MAGI2_EXPERT_CHUNK"], "1024")
-        expected["sampler"].update(TELA_MAGI2_EXPERT_CHUNK="1280", TELA_MAGI2_LOOKAHEAD_HEADS="1")
+        expected = cast(dict[str, object], json.loads(base.stdout))
+        sampler = cast(dict[str, str], expected["sampler"])
+        self.assertNotIn("TELA_MAGI2_LOOKAHEAD_HEADS", sampler)
+        self.assertEqual(sampler["TELA_MAGI2_EXPERT_CHUNK"], "1024")
+        sampler.update(TELA_MAGI2_EXPERT_CHUNK="1280", TELA_MAGI2_LOOKAHEAD_HEADS="1")
         self.assertEqual(json.loads(tuned.stdout), expected)
 
     def test_bundle_overrides_are_validated(self):
-        profile = json.loads((ROOT / "pro6000.json").read_text())
+        profile = cast(dict[str, object], json.loads((ROOT / "pro6000.json").read_text()))
+        bundles = cast(dict[str, dict[str, object]], profile["bundles"])
         path = self.dir / "settings.json"
-        for bad in ([], {"EXPERT_CHUNK": "large"}, {"LITECA": 0}):
-            profile["bundles"]["speed"]["overrides"] = bad
+        invalid_values: tuple[object, ...] = ([], {"EXPERT_CHUNK": "large"}, {"LITECA": 0})
+        for bad in invalid_values:
+            bundles["speed"]["overrides"] = bad
             _ = path.write_text(json.dumps(profile))
             invalid = self.launch("--settings", path, "--preset", "speed")
             self.assertNotEqual(invalid.returncode, 0)
