@@ -1,5 +1,5 @@
  native/CMakeLists.txt                        |   28 +
- native/apps/magi2_forward/main.cpp           |  234 ++++
+ native/apps/magi2_forward/main.cpp           |  245 ++++
  native/apps/magi2_inspect/main.cpp           |   35 +
  native/apps/magi2_wan/main.cpp               |   93 ++
  native/src/kernels/attn/fp4_dense_120a.cu    |   55 +-
@@ -12,24 +12,24 @@
  native/src/kernels/linear/nvfp4_quant.cu     |   13 +
  native/src/models/magi2/contract.cpp         |  259 ++++
  native/src/models/magi2/contract.h           |   75 ++
- native/src/models/magi2/forward.cu           | 1692 ++++++++++++++++++++++++++
- native/src/models/magi2/forward.h            |  105 ++
- native/src/models/magi2/liteca_impl.cuh      |  362 ++++++
+ native/src/models/magi2/forward.cu           | 1745 ++++++++++++++++++++++++++
+ native/src/models/magi2/forward.h            |  107 ++
+ native/src/models/magi2/liteca_impl.cuh      |  446 +++++++
  native/src/models/magi2/packed_io.cuh        |   52 +
  native/src/models/magi2/resident_impl.cuh    |  126 ++
- native/tests/cpu/models/magi2_contract.cpp   |  136 +++
+ native/tests/cpu/models/magi2_contract.cpp   |  136 ++
  native/tools/magi2/ADVANCED.md               |  176 +++
  native/tools/magi2/LITECA.md                 |  122 ++
  native/tools/magi2/M1.md                     |  134 ++
  native/tools/magi2/README.md                 |  134 ++
  native/tools/magi2/RELEASE.md                |  177 +++
- native/tools/magi2/bridge.py                 |  484 ++++++++
+ native/tools/magi2/bridge.py                 |  501 ++++++++
  native/tools/magi2/build_magi2.sh            |   11 +
  native/tools/magi2/convert_wan.py            |   33 +
  native/tools/magi2/fetch_reference.py        |  108 ++
- native/tools/magi2/host_cache.py             |  244 ++++
- native/tools/magi2/pro6000.json              |   21 +
- native/tools/magi2/resident.py               |  191 +++
+ native/tools/magi2/host_cache.py             |  325 +++++
+ native/tools/magi2/pro6000.json              |   35 +
+ native/tools/magi2/resident.py               |  215 ++++
  native/tools/magi2/test_host.sh              |   23 +
- native/tools/magi2/test_resident.py          |  275 +++++
- 34 files changed, 5592 insertions(+), 25 deletions(-)
+ native/tools/magi2/test_resident.py          |  388 ++++++
+ 34 files changed, 5991 insertions(+), 25 deletions(-)
