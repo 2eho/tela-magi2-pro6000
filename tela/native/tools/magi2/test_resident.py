@@ -298,6 +298,41 @@ class Launcher(TemporaryCase):
         self.assertEqual(mix.pop("TELA_MAGI2_LITECA_AUDIO_MIX"), "0.5")
         self.assertEqual(mix, av)
 
+    def test_speed_preset_expands_to_full_av(self):
+        single = self.launch("--preset", "speed", "--placement", "suffix")
+        paired = self.launch("--preset", "grouped-av", "--experiment", "av-speed",
+                             "--placement", "suffix")
+        self.assertEqual(single.returncode, 0, single.stderr)
+        self.assertEqual(paired.returncode, 0, paired.stderr)
+        plan = json.loads(single.stdout)
+        self.assertEqual(plan, json.loads(paired.stdout))
+        opts = plan["sampler"]
+        self.assertEqual(opts["TELA_MAGI2_LITECA_WARMUP"], "3")
+        self.assertEqual(opts["TELA_MAGI2_LITECA_MAX_SKIP"], "2")
+        self.assertEqual(opts["TELA_MAGI2_LITECA_TAIL"], "2")
+        self.assertEqual(opts["TELA_MAGI2_LITECA_PHASE_IO"], "1")
+        self.assertNotIn("TELA_MAGI2_LITECA_REQUIRE_SKIP", opts)
+        cmd = plan["command"]
+        self.assertEqual(cmd[cmd.index("--target-layers") + 1], "24")
+        self.assertFalse(self.out.exists())
+
+    def test_speed_preset_rejects_conflicting_overrides(self):
+        second = self.launch("--preset", "speed", "--experiment", "hybrid-step2")
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("bundled preset", second.stderr)
+        profile = json.loads((ROOT / "pro6000.json").read_text())
+        path = self.dir / "settings.json"
+        profile["bundles"]["speed"]["experiment"] = ""
+        _ = path.write_text(json.dumps(profile))
+        invalid = self.launch("--settings", path, "--preset", "speed")
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("specify an experiment", invalid.stderr)
+        del profile["bundles"]
+        _ = path.write_text(json.dumps(profile))
+        old = self.launch("--settings", path, "--preset", "grouped")
+        self.assertEqual(old.returncode, 0, old.stderr)
+        self.assertNotIn("TELA_MAGI2_LITECA", json.loads(old.stdout)["sampler"])
+
     def test_invalid_av_settings_rejected(self):
         profile = json.loads((ROOT / "pro6000.json").read_text())
         settings = self.dir / "profile.json"

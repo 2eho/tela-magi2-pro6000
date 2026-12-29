@@ -10,6 +10,8 @@ Use [the measured configuration](G4-482B.md) with `--preset grouped --placement 
 
 **Optional [LiteCa hybrid](LITECA.md)** reduced repeat sampling from 243.48 s to **197.93 s** on the same input. It skipped three transformer evaluations and changed the output. Final relative L2 drift was 8.21% for video and 4.13% for audio. This approximation is disabled by default.
 
+**[Tela + LiteCa AV](G4-LITECA-AV.md)** supports both video and audio prediction on one card. For the speed-first experiment use `resident.py --preset speed --placement suffix` with your prepared jobs. It permits up to two consecutive forecasts and wider error limits. It remains opt-in. Results for the other AV presets do not apply to this setting.
+
 > [!IMPORTANT]
 > **Source available under the original licenses.** The [Tela BUSL-1.1](LICENSE) limits production use. For covered MAGI materials and outputs, the [MAGI Model Community License v1.0](MAGI2_LICENSE.txt) requires prior written authorization for commercial use and restricts training or improving other AI models. Sections III, IV, V.2, VI and Annex 1 apply, including redistribution and acceptable-use rules. See [NOTICE](NOTICE). This independent project has no official affiliation with Sfumato AI or Sand AI.
 

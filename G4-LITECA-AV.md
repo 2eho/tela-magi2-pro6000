@@ -26,6 +26,12 @@ python3 -B native/tools/magi2/resident.py \
 - 查看日志中的 `gate basis ready`、`active rows`、`forecast, transformer skipped` 和末尾总计。内存不足或预测误差过大可能全算。测速时可加 `--require-skip`，普通任务省略。退出采样器后再按输入清单解码。
 - 脚本读取 [pro6000.json](tela/native/tools/magi2/pro6000.json)。运行中按阶段复用 LiteCa 缓冲区，完整计算只保留旧锚点拟合所需的采样行。权重传输合并相邻且已激活的专家，保留各自尺度。对照与实验都启用常驻的压缩 MLP 权重和主存文件页刷新。
 
+## 速度优先
+
+将上面示例中的 `--preset grouped-av --placement suffix --experiment av-step2-mix` 换成 `--preset speed --placement suffix`。不要同时传入 `--experiment`。如果要连续处理多条同布局任务，把它们作为多组 `--job` 一起传入，避免每条重复加载权重。
+
+`speed` 展开为 `grouped-av` 和 `av-speed`。这项实验采用 3 步预热、3 步刷新间隔，允许连续预测两步，最后两步全算。视频和音频预测误差门限分别放宽到 0.30 和 0.45，音频按 0.5 混合。仍保留 16 次更新，实际跳过的计算由预测误差检查决定。没有启用降分辨率的 Spectral Tracing。不要用下面两个旧档位的数据估计这个档位的画面质量。
+
 ## 单条实测与边界
 
 2026-12-29，一张 RTX PRO 6000 Blackwell Server Edition，系统内存约 177 GiB，848×480，12.5 fps，65 帧，种子 42，无锁定首帧。40 层，全注意力，16 次更新。下表为同一预处理输入、同一测试二进制、同一权重布局的串行测量。计时从各采样进程启动到第 16 步同步结束，含首步和逐步检查点，不含提前准备的主存及显存权重、编码或解码。

@@ -14,10 +14,18 @@ HERE = Path(__file__).resolve().parent
 
 def build(args):
     profile = json.loads(args.settings.read_text())
-    values = {**profile["base"], **profile["presets"][args.preset]}
-    if args.experiment:
-        values.update(profile["experimental"][args.experiment])
-    host = profile.get("host_by_preset", {}).get(args.preset, {})
+    preset, experiment = args.preset, args.experiment
+    bundles = profile.get("bundles", {})
+    if preset in bundles:
+        if preset in profile["presets"] or experiment is not None:
+            raise ValueError("a bundled preset cannot have a second preset or experiment")
+        preset, experiment = bundles[preset]["preset"], bundles[preset]["experiment"]
+        if not isinstance(experiment, str) or not experiment:
+            raise ValueError("a bundled preset must specify an experiment")
+    values = {**profile["base"], **profile["presets"][preset]}
+    if experiment:
+        values.update(profile["experimental"][experiment])
+    host = profile.get("host_by_preset", {}).get(preset, {})
     layers = host.get("layers", profile["host_layers"])
     reserve = host.get("reserve_gib", 8)
     refresh = host.get("touch_dense_seconds", 0)
@@ -155,7 +163,7 @@ def main():
     p.add_argument(
         "--preset",
         default="original-order",
-        help="select a preset in the settings JSON",
+        help="select a preset or a bundled preset with an explicit experiment in the settings JSON",
     )
     p.add_argument(
         "--experiment",

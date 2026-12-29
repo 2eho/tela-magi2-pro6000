@@ -11,7 +11,15 @@
   "host_by_preset": {
     "grouped-av": { "layers": 24, "reserve_gib": 5, "touch_dense_seconds": 0.37 }
   },
+  "bundles": {
+    "speed": { "preset": "grouped-av", "experiment": "av-speed" }
+  },
   "experimental": {
+    "av-speed": {
+      "LITECA": 1, "LITECA_RANK": 1, "LITECA_PHASE_IO": 1, "LITECA_STEP_CLOCK": 1,
+      "LITECA_WARMUP": 3, "LITECA_REFRESH": 3, "LITECA_MAX_SKIP": 2, "LITECA_TAIL": 2,
+      "LITECA_VIDEO_ERROR": 0.30, "LITECA_AUDIO_ERROR": 0.45, "LITECA_AUDIO_MIX": 0.5
+    },
     "av-step2": { "LITECA": 1, "LITECA_RANK": 1, "LITECA_STEP_CLOCK": 1, "LITECA_PHASE_IO": 1, "LITECA_AUDIO_ERROR": 0.20, "LITECA_TAIL": 2 },
     "av-step2-mix": { "LITECA": 1, "LITECA_RANK": 1, "LITECA_STEP_CLOCK": 1, "LITECA_PHASE_IO": 1, "LITECA_AUDIO_ERROR": 0.20, "LITECA_TAIL": 2, "LITECA_AUDIO_MIX": 0.50 },
     "hybrid-trial": { "LITECA": 1, "LITECA_HYBRID": 1, "LITECA_RANK": 2, "LITECA_AUDIO_MIX": 0.50, "LITECA_AUDIO_ERROR": 0.20, "LITECA_TAIL": 5 },
