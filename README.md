@@ -4,13 +4,23 @@
 
 An independent C++20 and CUDA research backend targeting **one NVIDIA RTX PRO 6000 Blackwell with 96 GB of VRAM**. The key question is how to run a transformer whose packed NVFP4 checkpoint alone occupies about 272 GB. The implementation streams groups of experts to the GPU and keeps selected weights resident across denoising steps.
 
-**Measured on one RTX PRO 6000.** The CUDA sampler completed all 40 layers and 16 steps of MAGI-2 Base 482B. At 848 × 480 and 65 frames, full attention took **561.23 s** from process start versus **962.94 s** for the [community sampler](https://github.com/mesmerlord/ComfyUI-MAGI2Wrapper/tree/d175746d8b1dec6df2771ec699d4556c76f9d61e) on the same GPU. Add 262.62 s of shared host preparation to either first run. Repeating the input in the same native process took **243.48 s**. Peak GPU memory was **93.05 GiB**.
+## MAGI-2 Base 482B on one RTX PRO 6000
 
-Use [the measured configuration](G4-482B.md) with `--preset grouped --placement suffix`. The comparison used one input, full attention and no step skipping. It covers sampling only. The two backends use different expert arithmetic. Output quality, encoding and decoding need separate evaluation. Model weights and codecs are external. [Step timings](benchmarks/g4-native.csv) · [Method and limits](G4-482B.md#同卡实测)
+The first sample took **20 min 26 s with the community sampler, 13 min 44 s with Tela and about 12 min with Tela + LiteCa**. The combined preset cut first-run time by **41.3%** versus the community sampler. On the second sample, it saved **89.13 s (36.6%)** over Tela alone.
 
-**Optional [LiteCa hybrid](LITECA.md)** reduced repeat sampling from 243.48 s to **197.93 s** on the same input. It skipped three transformer evaluations and changed the output. Final relative L2 drift was 8.21% for video and 4.13% for audio. This approximation is disabled by default.
+All three configurations sampled the same 5.20 s clip (848 × 480, 65 frames at 12.5 fps, seed 42) with 40 layers, full attention and 16 updates. Timings exclude downloads, prompt encoding, decoding and muxing.
 
-**[Tela + LiteCa AV](G4-LITECA-AV.md)** supports both video and audio prediction on one card. For the speed-first experiment use `resident.py --preset speed --placement suffix` with your prepared jobs. It permits up to two consecutive forecasts and wider error limits. It remains opt-in. Results for the other AV presets do not apply to this setting.
+| Sampling time | [Community](https://github.com/mesmerlord/ComfyUI-MAGI2Wrapper/tree/d175746d8b1dec6df2771ec699d4556c76f9d61e) | [Tela](G4-482B.md) | [Tela + LiteCa](G4-LITECA-AV.md) |
+| --- | ---: | ---: | ---: |
+| First sample including host prep | 1,225.56 s | 823.85 s | **719.68 s** |
+| First sample, steps 2–16 only | 378.43 s | 228.13 s | **137.69 s** |
+| Second sample in the same process | Not measured | 243.48 s | **154.35 s** |
+
+Each run started with 11 weight shards already in RAM. The first row includes loading the remaining weights. The repeat used the same input and reused the loaded weights. The community sampler and Tela use different arithmetic for experts, and the LiteCa preset changes weight placement. These results compare whole configurations on one input. Speed and output quality can vary.
+
+Use `--preset grouped --placement suffix` for full evaluation or `--preset speed --placement suffix` for video and audio prediction with [resident.py](tela/native/tools/magi2/resident.py). LiteCa is opt-in. It skipped 6 of 16 transformer evaluations in each run. Model weights and codecs are external.
+
+[Community and Tela step log](benchmarks/g4-native.csv) · [Tela + LiteCa step log](benchmarks/g4-av-speed.csv) · [Speed preset and timing details](G4-LITECA-AV.md#速度优先) · [Earlier hybrid preset](LITECA.md)
 
 > [!IMPORTANT]
 > **Source available under the original licenses.** The [Tela BUSL-1.1](LICENSE) limits production use. For covered MAGI materials and outputs, the [MAGI Model Community License v1.0](MAGI2_LICENSE.txt) requires prior written authorization for commercial use and restricts training or improving other AI models. Sections III, IV, V.2, VI and Annex 1 apply, including redistribution and acceptable-use rules. See [NOTICE](NOTICE). This independent project has no official affiliation with Sfumato AI or Sand AI.
