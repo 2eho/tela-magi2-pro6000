@@ -68,6 +68,51 @@ class Placement(TemporaryCase):
             check=False,
         )
 
+    def test_dense_page_refresh_is_selective_and_shuts_down(self):
+        report = self.dir / "stats.json"
+        for name in self.weights.values():
+            h = json.dumps({
+                "block.layers.0.attention.q.weight": {"data_offsets": [0, 8192]},
+                "block.layers.0.mlp.gate_up_proj.weight": {"data_offsets": [8192, 8448]},
+                "block.layers.0.mlp.moe_mlp.W_down.weight_scale": {"data_offsets": [8448, 8704]},
+            }).encode()
+            (self.dir / name).write_bytes(len(h).to_bytes(8, "little") + h + bytes(8704))
+        run = self.run_command(
+            "--target-layers", "1", "--touch-dense-seconds", "0.1", "--record", report,
+            probe="import sys; sys.exit(7)",
+        )
+        self.assertEqual(run.returncode, 7, run.stderr)
+        meta = json.loads(report.read_text())
+        self.assertEqual(meta["dense_GiB"] * 2**30, 2 * 8192)
+        self.assertIn("refresh_read_GiB", meta)
+
+    def test_bad_dense_header_and_interval_fail_before_child(self):
+        for value in ("-1", "nan", "0.01", "0.5"):
+            run = self.run_command(
+                "--target-layers", "1", "--touch-dense-seconds", value,
+                probe="print('child started')",
+            )
+            self.assertNotEqual(run.returncode, 0)
+            self.assertNotIn("child started", run.stdout)
+
+    def test_parent_memfd_reused_without_copying(self):
+        import fcntl
+
+        shard = self.dir / next(iter(self.weights.values()))
+        fd = os.memfd_create("placement-test", os.MFD_ALLOW_SEALING)
+        self.addCleanup(os.close, fd)
+        os.write(fd, shard.read_bytes())
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
+                    fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_WRITE)
+        shard.unlink()
+        shard.symlink_to(f"/proc/{os.getpid()}/fd/{fd}")
+        report = self.dir / "placement.json"
+        res = self.run_command("--target-layers", "1", "--record", report)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(report.read_text())
+        self.assertEqual(data["copies"], [])
+        self.assertEqual(data["shared"], [shard.name])
+
     def test_read_and_sealing(self):
         report = self.dir / "stats.json"
         res = self.run_command(
@@ -228,6 +273,39 @@ class Launcher(TemporaryCase):
         self.assertEqual(a.pop("TELA_MAGI2_LITECA_TAIL"), "5")
         self.assertEqual(b.pop("TELA_MAGI2_LITECA_TAIL"), "2")
         self.assertEqual(a, b)
+
+    def test_full_av_uses_same_tela_backend(self):
+        plans = []
+        for extra in ((), ("--experiment", "av-step2"), ("--experiment", "av-step2-mix")):
+            run = self.launch("--preset", "grouped-av", "--placement", "suffix", *extra)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            plan = json.loads(run.stdout)
+            cmd = plan["command"]
+            for flag, value in (("--target-layers", "24"), ("--reserve", "5"),
+                                ("--touch-dense-seconds", "0.37")):
+                self.assertEqual(cmd[cmd.index(flag) + 1], value)
+            opts = plan["sampler"]
+            self.assertEqual(opts["TELA_MAGI2_DENSE_CACHE_MIB"], "2048")
+            self.assertEqual(opts["TELA_MAGI2_CACHE_GIB"], "82")
+            self.assertEqual(opts["TELA_MAGI2_GROUP_QUANT"], "1")
+            self.assertNotIn("TELA_MAGI2_LITECA_HYBRID", opts)
+            plans.append(opts)
+        full, av, mix = plans
+        self.assertNotIn("TELA_MAGI2_LITECA", full)
+        for key in ("LITECA", "LITECA_PHASE_IO", "LITECA_STEP_CLOCK", "LITECA_RANK"):
+            self.assertEqual(av["TELA_MAGI2_" + key], "1")
+        self.assertEqual(full, {k: v for k, v in av.items() if "LITECA" not in k})
+        self.assertEqual(mix.pop("TELA_MAGI2_LITECA_AUDIO_MIX"), "0.5")
+        self.assertEqual(mix, av)
+
+    def test_invalid_av_settings_rejected(self):
+        profile = json.loads((ROOT / "pro6000.json").read_text())
+        settings = self.dir / "profile.json"
+        for bad in ({"LITECA_STEP_CLOCK": 1}, {"LITECA": 1, "LITECA_PHASE_IO": 1, "LITECA_RANK": 2},
+                    {"LITECA": 1, "LITECA_PHASE_IO": 1, "LITECA_HYBRID": 1, "LITECA_RANK": 1}):
+            profile["experimental"]["invalid"] = bad
+            settings.write_text(json.dumps(profile))
+            self.assertNotEqual(self.launch("--settings", settings, "--experiment", "invalid").returncode, 0)
 
     def test_step_clock_is_the_only_change(self):
         plans = []

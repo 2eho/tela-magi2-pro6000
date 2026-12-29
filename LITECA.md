@@ -8,6 +8,9 @@ token-dependent hyperconnections. The H3 adapter uses different gates.
 LiteCa is **off by default**, including in the `pro6000` profile.
 Use the full run as the reference when measuring a new input.
 
+For video and audio forecasts on one RTX PRO 6000, see the
+[rank-1 AV presets and controlled comparison](G4-LITECA-AV.md).
+
 ## Single-GPU hybrid mode
 
 Start with the [prepared jobs example](G4-482B.md) in `tela/`.

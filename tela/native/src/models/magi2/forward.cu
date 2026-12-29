@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -625,13 +626,35 @@ __global__ void swiglu7_kernel(const B* in,B* out,int width,std::size_t n) {
 void swiglu(const B* in,B* out,int rows,int width,S s){
   const auto n=size(rows,width);if(n){swiglu7_kernel<<<grids(n),k_threads,0,s>>>(in,out,width,n);launch_check();}
 }
+struct DenseCache {
+  std::unordered_map<std::string,DenseMatrix> matrices;
+  std::uint64_t bytes{};
+  const DenseMatrix& get(const Safetensors& ws,const std::string& key,int groups,int group,
+                         int out,int in,bool native,S s,std::optional<DenseMatrix>& temp,
+                         std::uint64_t limit,std::uint64_t reserve){
+    const auto id=key+"#"+std::to_string(group);
+    if(auto it=matrices.find(id);it!=matrices.end())return it->second;
+    temp.emplace(ws,key,groups,group,out,in,native,s);
+    if(!temp->packed.mem.n||bytes>=limit||temp->packed.mem.n>limit-bytes)return *temp;
+    if(::tela::cuda::device_vram_info().free_bytes<reserve)return *temp;
+    bytes+=temp->packed.mem.n;
+    return matrices.emplace(id,std::move(*temp)).first->second;
+  }
+};
 void group_mlp(const Safetensors& ws,const std::string& gatekey,const std::string& downkey,
-               const Groups& g,int ng,const B* x,B* y,int hidden,int width,int chunk,bool native_dense,S s){
+               const Groups& g,int ng,const B* x,B* y,int hidden,int width,int chunk,bool native_dense,S s,
+               DenseCache* cache=nullptr,const ForwardOptions* opts=nullptr){
   Device<B> tmp(size(chunk,2*width)),act(size(chunk,width));
   for(int m=0;m<ng;++m){
     const auto r=g.range(ng,m);if(!r.count)continue;
-    DenseMatrix wg(ws,gatekey,ng,m,2*width,hidden,native_dense,s);
-    DenseMatrix wd(ws,downkey,ng,m,hidden,width,native_dense,s);
+    std::optional<DenseMatrix> gate,down;
+    auto matrix=[&](const std::string& key,int o,int i,std::optional<DenseMatrix>& temp)->const DenseMatrix&{
+      if(cache&&opts&&opts->dense_cache_bytes)
+        return cache->get(ws,key,ng,m,o,i,native_dense,s,temp,opts->dense_cache_bytes,opts->cache_reserve_bytes);
+      return temp.emplace(ws,key,ng,m,o,i,native_dense,s);
+    };
+    const auto& wg=matrix(gatekey,2*width,hidden,gate);
+    const auto& wd=matrix(downkey,hidden,width,down);
     Device<std::uint8_t> scratch(std::max(wg.scratch_bytes(chunk),wd.scratch_bytes(chunk)));
     for(int start=0;start<r.count;start+=chunk){
       const int n=std::min(chunk,r.count-start);
@@ -643,9 +666,9 @@ void group_mlp(const Safetensors& ws,const std::string& gatekey,const std::strin
   }
 }
 void dense_mlp(const ArchConfig& a,const Safetensors& ws,const std::string& p,const Groups& g,int ng,
-               const B* h,B* y,int chunk,bool native_dense,S s){
+               const B* h,B* y,int chunk,bool native_dense,S s,DenseCache& cache,const ForwardOptions& opts){
   Device<B> x(size(g.rows,a.hidden));group_rms(ws,p+"pre_norm.weight",g,ng,h,x.get(),a.hidden,s);
-  group_mlp(ws,p+"gate_up_proj.weight",p+"down_proj.weight",g,ng,x.get(),y,a.hidden,a.dense_width,chunk,native_dense,s);
+  group_mlp(ws,p+"gate_up_proj.weight",p+"down_proj.weight",g,ng,x.get(),y,a.hidden,a.dense_width,chunk,native_dense,s,&cache,&opts);
 }
 
 __global__ void gather_head(const B* x,B* out,int split,int d,int h,std::size_t n){
@@ -803,20 +826,35 @@ struct BatchIo {
     auto list=std::make_unique<std::vector<RepackJob>>(max_jobs);
     std::vector<DevCopy> copies;copies.reserve(fresh.size()*4);
     int j=0;std::uint64_t bytes=0;
-    auto enqueue=[&](const ExpertBank& bank,std::size_t expert,NativeFp4& dst){
+    // Compact each matrix separately so consecutive expert IDs are contiguous
+    // on both sides of the transfer. Never read an inactive bank across a gap.
+    auto enqueue=[&](const ExpertBank& bank,NativeFp4 ExpertSlot::*member){
       const auto n=size(bank.rows,bank.cols);
-      if(!bank.quantized()||expert>=std::size_t(bank.experts)||n/2>q_stride||n/16>sc_stride)
+      if(!bank.quantized()||n/2>q_stride||n/16>sc_stride)
         throw std::runtime_error("invalid batched NVFP4 bank");
-      auto* dq=q.get()+std::size_t(j)*q_stride;auto* ds=sc.get()+std::size_t(j)*sc_stride;
-      const auto* sq=bank.packed->data+expert*n/2;const auto* ss=bank.scales->data+expert*n/16;
-      copies.push_back({dq,bank.owner->slice(sq,n/2)});
-      copies.push_back({ds,bank.owner->slice(ss,n/16)});
-      (*list)[j++]={reinterpret_cast<const std::uint32_t*>(dq),reinterpret_cast<const std::uint32_t*>(ds),
-        static_cast<std::uint32_t*>(dst.w.codes),reinterpret_cast<std::uint32_t*>(const_cast<std::uint8_t*>(dst.w.block_scale)),
-        dst.w.scale,bank.rows,bank.cols/64,n/8,read_global(*bank.global,expert)};
-      bytes+=n/2+n/16;
+      auto* q_base=q.get()+std::size_t(j)*q_stride;
+      auto* sc_base=sc.get()+std::size_t(j)*sc_stride;
+      for(std::size_t i=0;i<fresh.size();){
+        const auto first=fresh[i].first;
+        std::size_t end=i+1;
+        while(end<fresh.size()&&fresh[end].first==first+(end-i))++end;
+        const auto count=end-i;
+        if(first>=std::size_t(bank.experts)||count>std::size_t(bank.experts)-first)
+          throw std::runtime_error("invalid batched NVFP4 expert span");
+        copies.push_back({q_base+i*(n/2),bank.owner->slice(bank.packed->data+first*(n/2),count*(n/2))});
+        copies.push_back({sc_base+i*(n/16),bank.owner->slice(bank.scales->data+first*(n/16),count*(n/16))});
+        for(;i<end;++i){
+          auto& dst=fresh[i].second->*member;
+          (*list)[j++]={reinterpret_cast<const std::uint32_t*>(q_base+i*(n/2)),
+            reinterpret_cast<const std::uint32_t*>(sc_base+i*(n/16)),
+            static_cast<std::uint32_t*>(dst.w.codes),reinterpret_cast<std::uint32_t*>(const_cast<std::uint8_t*>(dst.w.block_scale)),
+            dst.w.scale,bank.rows,bank.cols/64,n/8,read_global(*bank.global,fresh[i].first)};
+        }
+        bytes+=count*(n/2+n/16);
+      }
     };
-    for(const auto& [bank,slot]:fresh){enqueue(gu,bank,slot->native_gu);enqueue(dw,bank,slot->native_dw);}
+    enqueue(gu,&ExpertSlot::native_gu);
+    enqueue(dw,&ExpertSlot::native_dw);
     if(uploader)uploader->upload_batch(copies,s);
     else for(const auto& c:copies)CUDA_CHECK(cudaMemcpyAsync(c.dst_dev,c.src.ptr(),c.src.bytes,cudaMemcpyHostToDevice,s));
     pending.push_back(std::move(list));
@@ -830,6 +868,7 @@ struct BatchIo {
 // prefix-only cache is pathological for this model larger than device RAM.
 // The reserve is a guard rather than a guarantee against later OOMs.
 struct NativeCache {
+  DenseCache dense;
   std::uint64_t capacity{},reserve{},used{},hits{},misses{},quota{},dma_bytes{},dma_batches{};
   os::AsyncPrefaulter host_reader;
   Device<std::uint8_t> resident_storage;
@@ -1419,13 +1458,25 @@ static void forward_impl(const ArchConfig& a,const Safetensors& ws,const Forward
         liteca_cache?liteca_cache->record(layer*2):LiteCaRecord{});
     mhc_pre(ws,prefix+"mhc_mlp.",groups,ng,states.get(),h,a.hidden,opts.row_chunk,stream);
     if(routed)moe_layer(a,ws,prefix+"mlp.",groups,h.x.get(),branch.get(),opts.row_chunk,opts.expert_chunk,opts.native_experts_fp4,opts.native_dense_fp4,opts.prefetch_experts,opts.expert_group_size,layer,cache,opts,stream);
-    else dense_mlp(a,ws,prefix+"mlp.",groups,ng,h.x.get(),branch.get(),opts.row_chunk,opts.native_dense_fp4,stream);
+    else dense_mlp(a,ws,prefix+"mlp.",groups,ng,h.x.get(),branch.get(),opts.row_chunk,opts.native_dense_fp4,stream,cache->dense,opts);
     mhc_post(states.get(),branch.get(),h,in.rows,a.hidden,stream,
         liteca_cache?liteca_cache->record(layer*2+1):LiteCaRecord{});
     if(opts.verbose){CUDA_CHECK(cudaStreamSynchronize(stream));std::fprintf(stderr,"magi2 layer %d/%d complete\n",layer+1,a.layers);}
   }
+  if(step==0&&opts.dense_cache_bytes)
+    std::fprintf(stderr,"magi2 dense MLP cached %zu matrices, %.2f MiB\n",cache->dense.matrices.size(),double(cache->dense.bytes)/(1<<20));
   post_embed(a,ws,groups,perm.get(),states.get(),output,opts.row_chunk,stream);
-  if(liteca_cache)liteca_cache->finish(ws,states.get(),output,step,stream);
+  if(liteca_cache){
+    if(liteca_cache->rebuild_io()){
+      // Post projection consumed all states. Save only active rows, then
+      // replay the input adapter with unchanged latents, time and permutation.
+      h.x=Device<B>();
+      branch=Device<B>();
+      liteca_cache->capture_output(states.get(),stream);
+      pre_embed(a,ws,in,groups,perm.get(),states.get(),opts.row_chunk,cache,stream);
+    }
+    liteca_cache->finish(ws,states.get(),output,step,stream);
+  }
   CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 static void run_forward(const ArchConfig& a,const Safetensors& ws,const ForwardInput& in,float* output,
@@ -1517,7 +1568,7 @@ void sample_range(const ArchConfig& a,const Safetensors& ws,const ForwardInput& 
       a.time_channel_dim,counts.video_rows,counts.audio_rows,counts.locked_video_rows,tv,ta,time.n);launch_check();
     forward_impl(a,ws,current,vel.get(),stream,per_layer,&cache,
       (opts.video_window_rows||opts.adaptive_attention||opts.fp4_attention)?&tiles:nullptr,per_layer.liteca?&lc:nullptr,i);
-    if(per_layer.liteca_hybrid)lc.prepare_hybrid(stream);
+    if(per_layer.liteca_hybrid||per_layer.liteca_phase_io)lc.prepare_basis(stream);
     const auto update=size(counts.video_rows+counts.audio_rows,width);
     const float dv=tv-shifted_time(i+1,a.inference_steps,a.video_shift);
     const float da=ta-shifted_time(i+1,a.inference_steps,a.audio_shift);
@@ -1607,8 +1658,10 @@ static void run_sample(const ArchConfig& a,const Safetensors& ws,const ForwardIn
   if(output!=initial.latents)CUDA_CHECK(cudaMemcpyAsync(output,initial.latents,n*sizeof(float),cudaMemcpyDeviceToDevice,stream));
   if(opts.liteca_require_skip&&(!opts.liteca||opts.liteca_max_skip<=0||opts.start_step>=a.inference_steps))
     throw std::invalid_argument("require-skip needs enabled LiteCa and remaining sampler steps");
-  if(opts.liteca_step_clock&&!opts.liteca_hybrid)
-    throw std::invalid_argument("LiteCa step clock requires hybrid mode");
+  if(opts.liteca_step_clock&&!opts.liteca)
+    throw std::invalid_argument("LiteCa step clock requires LiteCa");
+  if(opts.liteca_phase_io&&(!opts.liteca||opts.liteca_hybrid||opts.liteca_rank!=1))
+    throw std::invalid_argument("LiteCa phase IO requires full rank-1 LiteCa");
   if(opts.liteca_hybrid&&(!opts.liteca||counts.audio_rows<=0||opts.liteca_max_skip>1))
     throw std::invalid_argument("hybrid LiteCa requires generated audio and at most one consecutive skip");
   stage_resident_layers(a,ws,opts,cache,initial.rows);

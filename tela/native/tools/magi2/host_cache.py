@@ -14,6 +14,7 @@ import resource
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -55,6 +56,19 @@ def heat(p: Path) -> float:
         return sum(bytes(v).translate(LOW_BIT)) / count
 
 
+def already_sealed(path: Path) -> bool:
+    """Reuse immutable Linux memory files from a parent placement process."""
+    if not path.is_symlink():
+        return False
+    with path.open("rb") as f:
+        try:
+            seals = fcntl.fcntl(f.fileno(), fcntl.F_GET_SEALS)
+        except OSError:
+            return False
+    required = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
+    return seals & required == required
+
+
 def copy_to_ram(p: Path, fd: int) -> int:
     with p.open("rb", buffering=0) as source:
         size = os.fstat(source.fileno()).st_size
@@ -78,6 +92,59 @@ def copy_to_ram(p: Path, fd: int) -> int:
     return fd
 
 
+def dense_regions(path: Path, files: ExitStack):
+    """Select file-backed layer data left after expert and packed MLP staging."""
+    length = path.stat().st_size
+    with path.open("rb") as source:
+        count = int.from_bytes(source.read(8), "little")
+        if not 0 < count <= min(length - 8, 100_000_000):
+            raise ValueError(f"invalid safetensors header in {path.name}")
+        header = json.loads(source.read(count))
+        mapping = files.enter_context(mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ))
+    for name, meta in header.items():
+        if not name.startswith("block.layers."):
+            continue
+        if any(part in name for part in (
+            ".mlp.moe_mlp.W_gate_up.weight", ".mlp.moe_mlp.W_down.weight",
+            ".mlp.gate_up_proj.weight", ".mlp.down_proj.weight",
+        )):
+            continue
+        start, end = meta["data_offsets"]
+        if not 0 <= start <= end <= length - count - 8:
+            raise ValueError(f"invalid offsets for {name}")
+        if start < end:
+            yield mapping, count + 8 + start, count + 8 + end
+
+
+def maintain_dense(paths: list[Path], interval: float, files: ExitStack) -> int:
+    """Touch a byte per shared page. Do not pin pages or copy the weights."""
+    regions = [part for path in paths for part in dense_regions(path, files)]
+    amount = sum(end - start for _, start, end in regions)
+    if not regions:
+        return 0
+    if amount >= free():
+        raise MemoryError("insufficient host memory for the selected dense regions")
+    page = os.sysconf("SC_PAGE_SIZE")
+    stop = threading.Event()
+
+    def visit():
+        for mapping, start, end in regions:
+            # A strided bytes slice touches the pages in C and leaves them reclaimable.
+            _ = mapping[start:end:page]
+
+    def refresh():
+        while not stop.wait(interval):
+            visit()
+
+    visit()
+    worker = files.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=1))
+    future = worker.submit(refresh)
+    # Stop before joining the worker, then close the mappings in the outer stack.
+    files.callback(future.result)
+    files.callback(stop.set)
+    return amount
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("index", type=Path)
@@ -96,6 +163,10 @@ def main() -> int:
         "--reserve", type=float, default=8, help="minimum system memory left in GiB"
     )
     ap.add_argument("--workers", type=int, default=3)
+    ap.add_argument(
+        "--touch-dense-seconds", type=float, default=0,
+        help="opt in to refreshing uncached dense layer pages during the command",
+    )
     ap.add_argument(
         "--placement",
         choices=("warm", "suffix"),
@@ -116,6 +187,7 @@ def main() -> int:
         not sys.platform.startswith("linux")
         or not 1 <= args.workers <= 16
         or not args.reserve >= 2
+        or (args.touch_dense_seconds and not 0.1 <= args.touch_dense_seconds <= 60)
     ):
         ap.error("invalid settings or OS")
     t = time.monotonic()
@@ -136,6 +208,7 @@ def main() -> int:
     existing = set()
     if shm.is_dir() and os.path.ismount(shm):
         existing = {p for p in routed if p.stat().st_dev == shm.stat().st_dev}
+    existing.update(p for p in routed - existing if already_sealed(p))
     sizes = {p: p.stat().st_size for p in routed}
     eligible = sorted(routed - existing)
     if args.target_layers is not None:
@@ -213,6 +286,11 @@ def main() -> int:
             for p in gpu:
                 with p.open("rb") as fh:
                     os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            if args.touch_dense_seconds:
+                paths = sorted({parent / x for x in names} - existing - set(targets))
+                amount = maintain_dense(paths, args.touch_dense_seconds, files)
+                info.update(dense_GiB=amount / G, touch_dense_seconds=args.touch_dense_seconds)
+                print("refreshing dense pages GiB", round(amount / G, 3), flush=True)
             host_s = time.monotonic() - t
             host_read = resource.getrusage(resource.RUSAGE_SELF).ru_inblock / 2**21
             info.update(host_s=host_s, host_read_GiB=host_read)
@@ -234,6 +312,9 @@ def main() -> int:
             code = subprocess.run(command, check=False).returncode
             total_s = time.monotonic() - t
             info.update(total_s=total_s, exit=code)
+            if args.touch_dense_seconds:
+                total_read = resource.getrusage(resource.RUSAGE_SELF).ru_inblock / 2**21
+                info["refresh_read_GiB"] = total_read - host_read
             if args.record:
                 args.record.write_text(json.dumps(info, indent=1))
             print("combined", round(total_s, 3), "s, exit", code, flush=True)

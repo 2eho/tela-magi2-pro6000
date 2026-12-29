@@ -57,9 +57,11 @@ struct ForwardOptions {
   bool liteca=false;
   bool liteca_require_skip=false; // Benchmark-only. Fail instead of completing a no-skip run.
   bool liteca_hybrid=false;  // Keep hidden-state corrections for audio only, reuse last full video velocity.
-  bool liteca_step_clock=false; // Shared Tela step weights for hybrid fitting and prediction.
+  bool liteca_step_clock=false; // Shared Tela step weights for fitting and prediction.
+  std::uint64_t dense_cache_bytes=0; // Persistent, packed non-MoE MLPs only.
+  bool liteca_phase_io=false;   // Rebuild compact input after the layer loop to save VRAM.
   int liteca_tail=1;        // Always compute at least the final step.
-  float liteca_audio_mix=1.f; // Contribution of the audio forecast in hybrid mode.
+  float liteca_audio_mix=1.f; // Audio forecast contribution in hybrid or phased mode.
   int liteca_warmup=4;  // observe real full steps before constructing gate basis
   int liteca_refresh=3; // maximum scheduled interval between full steps
   int liteca_rank=2;    // 1..3 aggregate correction banks

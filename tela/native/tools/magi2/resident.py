@@ -17,8 +17,20 @@ def build(args):
     values = {**profile["base"], **profile["presets"][args.preset]}
     if args.experiment:
         values.update(profile["experimental"][args.experiment])
-    if values.get("LITECA_STEP_CLOCK") and not values.get("LITECA_HYBRID"):
-        raise ValueError("LiteCa step clock requires hybrid mode")
+    host = profile.get("host_by_preset", {}).get(args.preset, {})
+    layers = host.get("layers", profile["host_layers"])
+    reserve = host.get("reserve_gib", 8)
+    refresh = host.get("touch_dense_seconds", 0)
+    if any(type(x) not in (float, int) or not math.isfinite(x) for x in (reserve, refresh)):
+        raise ValueError("non-numeric host settings")
+    if reserve < 2 or (refresh and not 0.1 <= refresh <= 60):
+        raise ValueError("invalid host reserve or refresh interval")
+    if values.get("LITECA_STEP_CLOCK") and not values.get("LITECA"):
+        raise ValueError("LiteCa step clock requires LiteCa")
+    if values.get("LITECA_PHASE_IO") and (
+        not values.get("LITECA") or values.get("LITECA_HYBRID") or values.get("LITECA_RANK") != 1
+    ):
+        raise ValueError("phased I/O requires full rank-1 LiteCa")
     if args.require_skip:
         if not values.get("LITECA") or values.get("LITECA_MAX_SKIP", 1) <= 0:
             raise ValueError("--require-skip needs enabled LiteCa with a positive skip limit")
@@ -32,8 +44,8 @@ def build(args):
         raise ValueError("expected numeric MAGI-2 sampler settings")
     if (
         args.device < 0
-        or type(profile["host_layers"]) is not int
-        or profile["host_layers"] < 0
+        or type(layers) is not int
+        or layers < 0
     ):
         raise ValueError("invalid device or host layer count")
     if not os.access(args.native_bin, os.X_OK) or not args.native_bin.is_file():
@@ -47,10 +59,14 @@ def build(args):
         "--config",
         str(args.config.resolve(strict=True)),
         "--target-layers",
-        str(profile["host_layers"]),
+        str(layers),
         "--placement",
         args.placement,
     ]
+    if reserve != 8:
+        cmd += ["--reserve", str(reserve)]
+    if refresh:
+        cmd += ["--touch-dense-seconds", str(refresh)]
     outputs = set()
     if args.record:
         if (

@@ -30,6 +30,33 @@ struct MagiLiteCa {
   Device<float> stats,weights,accum,predicted,last_velocity;
   Device<B> compact_in,compact_out;
   std::array<Anchor,2> history;
+  // After forecasting, fitting needs only sampled rows from the expired bank.
+  static constexpr int fit_rows=32;
+  struct SampleRows { Device<B> residual,banks; };
+  std::array<SampleRows,2> expired;
+  Device<B> sample_rows(const B* base,const std::vector<std::int32_t>& idx,S s)const{
+    Device<B> saved(product(idx.size(),wide));
+    for(std::size_t i=0;i<idx.size();++i)
+      CUDA_CHECK(cudaMemcpyAsync(saved.get()+i*wide,base+size(idx[i],wide),
+        wide*sizeof(B),cudaMemcpyDeviceToDevice,s));
+    return saved;
+  }
+  void start_full(S s){
+    if(recorded==2){
+      auto& old=history[next];
+      for(int m=0;m<2;++m){
+        const int n=m?audio_count:video_count;
+        if(!n)continue;
+        const auto idx=liteca::sample_even_rows(0,n,fit_rows);
+        const auto off=m?size(video_count,wide):0;
+        expired[m].residual=sample_rows(old.residual.get()+off,idx,s);
+        expired[m].banks=sample_rows(old.banks.get()+off,idx,s);
+      }
+      old.residual=Device<B>();
+      old.banks=Device<B>();
+    }
+    accum=Device<float>(elems);
+  }
 
   std::uint64_t cache_bytes(int k)const{
     // Per rank and element, each of two BF16 bank slots takes 2 bytes. The FP32 accumulator takes 4.
@@ -38,7 +65,17 @@ struct MagiLiteCa {
           +std::uint64_t(latent)*8+std::uint64_t(feature_dim)*(k+1)*4;
   }
   bool fits(std::uint64_t need,std::size_t free)const{
-    return need<=opts.liteca_cache_bytes&&free>opts.cache_reserve_bytes&&need<=free-opts.cache_reserve_bytes;
+    // The phased rank-1 layout holds one BF16 residual/bank pair during the layer loop
+    // and an FP32 accumulator. Forecast has two pairs and compact I/O.
+    // At commit I/O becomes the next pair. Bound the larger transient
+    // alongside two pairs, plus the sampled fitting rows.
+    const auto io=opts.liteca_phase_io?std::uint64_t(elems)*4:0;
+    const auto scratch=opts.liteca_phase_io?std::uint64_t(wide)*fit_rows*16:0;
+    const auto projection=std::uint64_t(wide+arch.text_channels)*opts.row_chunk*sizeof(float);
+    const auto state=std::uint64_t(rows)*wide*sizeof(B);
+    const auto transient=io?io+projection+state+(std::uint64_t(64)<<20):0;
+    const auto room=std::max<std::uint64_t>(opts.cache_reserve_bytes,transient);
+    return need<=opts.liteca_cache_bytes&&free>room&&need-2*io+scratch<=free-room;
   }
   MagiLiteCa(const ArchConfig& a,int n,SampleCounts c,const ForwardOptions& o)
       :arch(a),opts(o),counts(c),rows(n),wide(a.hidden*4),
@@ -46,12 +83,14 @@ struct MagiLiteCa {
        feature_dim(a.layers*2*2*20),enabled(o.liteca) {
     video_begin=c.locked_video_rows;video_count=c.video_rows-c.locked_video_rows;audio_count=c.audio_rows;
     if(!enabled)return;
+    if(o.liteca_phase_io&&o.liteca_rank!=1)
+      throw std::invalid_argument("MAGI-2 phased LiteCa requires rank 1");
     if(o.liteca_hybrid){
       video_count=0;active_rows=audio_count;
     }
     if(o.liteca_tail<1||o.liteca_tail>a.inference_steps||
        !std::isfinite(o.liteca_audio_mix)||o.liteca_audio_mix<=0||o.liteca_audio_mix>1||
-       (!o.liteca_hybrid&&o.liteca_audio_mix!=1.f))
+       (!o.liteca_hybrid&&!o.liteca_phase_io&&o.liteca_audio_mix!=1.f))
       throw std::runtime_error("magi2 LiteCa: invalid tail or audio mix");
     if(o.liteca_rank<1||o.liteca_rank>3||o.liteca_warmup<3||o.liteca_warmup>8||
        o.liteca_refresh<2||o.liteca_refresh>5||o.liteca_max_skip<0||o.liteca_max_skip>2||
@@ -80,6 +119,7 @@ struct MagiLiteCa {
     compact_in=Device<B>();compact_out=Device<B>();stats=Device<float>();weights=Device<float>();accum=Device<float>();
     predicted=Device<float>();last_velocity=Device<float>();
     for(auto& h:history){h.residual=Device<B>();h.banks=Device<B>();h.step=-1;}
+    for(auto& e:expired){e.residual=Device<B>();e.banks=Device<B>();}
   }
   void disable(const char* why){
     release_history();
@@ -111,8 +151,21 @@ struct MagiLiteCa {
     }
     return out;
   }
-  void prepare_hybrid(S s){
+  void prepare_basis(S s){
     if(enabled&&!ready&&gate_samples.size()>=size(opts.liteca_warmup,feature_dim))init_basis(s);
+  }
+  bool rebuild_io()const{return ready&&enabled&&opts.liteca_phase_io;}
+  void allocate_io(){
+    compact_in=Device<B>(elems);
+    compact_out=Device<B>(elems);
+  }
+  void release_io(){
+    compact_in=Device<B>();
+    compact_out=Device<B>();
+  }
+  void capture_output(const B* states,S s){
+    allocate_io();
+    gather(states,compact_out.get(),s);
   }
   void init_basis(S s){
     mean.assign(feature_dim,0.0);
@@ -121,9 +174,6 @@ struct MagiLiteCa {
     basis=liteca::build_basis(gate_samples,n,feature_dim,opts.liteca_rank,arch.layers*2);
     rank=basis.live_rank;
     if(rank<=0){disable("no live gate-trajectory components");return;}
-    // All device banks allocated before allowing a skip. Include FP32
-    // accumulators, two BF16 residual+bank histories, compact I/O, velocity
-    // guards and tiny metadata; leave the same VRAM reserve as expert cache.
     const auto latent=size(rows,std::max(arch.video_channels,arch.audio_channels));
     const auto need=cache_bytes(rank);
     const auto free=::tela::cuda::device_vram_info().free_bytes;
@@ -133,10 +183,13 @@ struct MagiLiteCa {
       disable("compact cache exceeds configured capacity/free-VRAM reserve");return;
     }
     try{
-      compact_in=Device<B>(elems);compact_out=Device<B>(elems);
-      accum=Device<float>(product(elems,rank));weights=Device<float>(size(feature_dim,rank));
+      if(!opts.liteca_phase_io){
+        allocate_io();
+        accum=Device<float>(product(elems,rank));
+        for(auto& h:history){h.residual=Device<B>(elems);h.banks=Device<B>(product(elems,rank));}
+      }
+      weights=Device<float>(size(feature_dim,rank));
       predicted=Device<float>(latent);last_velocity=Device<float>(latent);
-      for(auto& h:history){h.residual=Device<B>(elems);h.banks=Device<B>(product(elems,rank));}
     }catch(const std::exception&){disable("device cache allocation failed");return;}
     // Tela's PCA weights are [rank, feature]. Reorder into one tiny block
     // [rank, modality, 20 coefficients] per mHC module.
@@ -146,8 +199,8 @@ struct MagiLiteCa {
                   packed.data()+std::size_t(m)*rank*40+k*40);
     weights.copy(packed.data(),s);CUDA_CHECK(cudaStreamSynchronize(s));
     ready=true;gate_samples.clear();
-    std::fprintf(stderr,"magi2 LiteCa gate basis ready rank=%d, active rows=%d, cache %.2f GiB\n",
-                 rank,active_rows,double(need)/(1ull<<30));
+    std::fprintf(stderr,"magi2 LiteCa gate basis ready rank=%d, active rows=%d, logical cache %.2f GiB, phased=%d\n",
+                 rank,active_rows,double(need)/(1ull<<30),int(opts.liteca_phase_io));
   }
   std::array<double,2> forecast_weights(const std::array<const Anchor*,2>& h,int step,int m)const{
     const int steps[]{h[0]->step,h[1]->step};
@@ -220,8 +273,11 @@ struct MagiLiteCa {
     if(video_begin+video_count>g.len[0]||audio_count>g.len[1])throw std::runtime_error("magi2 LiteCa row layout mismatch");
     forecast_ready=false;
     if(!ready)return false;
-    gather(states,compact_in.get(),s);
-    forecast_ready=forecast(step,s);
+    if(recorded>=2){
+      if(opts.liteca_phase_io)allocate_io();
+      gather(states,compact_in.get(),s);
+      forecast_ready=forecast(step,s);
+    }else if(!opts.liteca_phase_io)gather(states,compact_in.get(),s);
     if(forecast_ready){
       project(ws,compact_out.get(),predicted.get(),s);
       if(opts.liteca_hybrid){
@@ -230,11 +286,12 @@ struct MagiLiteCa {
         const auto end=size(counts.video_rows,stride);
         if(begin<end)CUDA_CHECK(cudaMemcpyAsync(predicted.get()+begin,last_velocity.get()+begin,
             (end-begin)*sizeof(float),cudaMemcpyDeviceToDevice,s));
-        if(opts.liteca_audio_mix<1.f){
-          const auto n=size(audio_count,stride);
-          liteca_damp_audio<<<grids(n),k_threads,0,s>>>(predicted.get()+end,last_velocity.get()+end,n,opts.liteca_audio_mix);
-          launch_check();
-        }
+      }
+      if(audio_count>0&&opts.liteca_audio_mix<1.f){
+        const int stride=std::max(arch.video_channels,arch.audio_channels);
+        const auto end=size(counts.video_rows,stride),n=size(audio_count,stride);
+        liteca_damp_audio<<<grids(n),k_threads,0,s>>>(predicted.get()+end,last_velocity.get()+end,n,opts.liteca_audio_mix);
+        launch_check();
       }
       const bool scheduled=liteca::is_anchor_step(step,arch.inference_steps,schedule);
       if(!scheduled&&guard_ok&&forecast_ratio<=2.5&&consecutive<opts.liteca_max_skip){
@@ -243,11 +300,16 @@ struct MagiLiteCa {
         if(err[0]<=std::max(0.4,3.0*opts.liteca_video_error)&&
            err[1]<=std::max(0.4,3.0*opts.liteca_audio_error)){
           CUDA_CHECK(cudaMemcpyAsync(out,predicted.get(),predicted.n*sizeof(float),cudaMemcpyDeviceToDevice,s));
+          if(opts.liteca_phase_io)release_io();
           ++skips_run;++consecutive;
           std::fprintf(stderr,"magi2 LiteCa step %d: forecast, transformer skipped\n",step+1);
           return true;
         }
       }
+    }
+    if(opts.liteca_phase_io){
+      release_io();
+      start_full(s);
     }
     consecutive=0;accum.zero(s);
     return false;
@@ -266,19 +328,33 @@ struct MagiLiteCa {
       const auto bank_start=m?std::size_t(rank)*size(video_count,wide):0;
       const auto modal_elems=size(count,wide);
       const int out=m?arch.audio_channels:arch.video_channels;
-      const auto idx=liteca::sample_even_rows(0,count,32);
-      const int n=int(idx.size()),ne=n*out;
+      const auto rows_to_fit=liteca::sample_even_rows(0,count,fit_rows);
+      const int n=int(rows_to_fit.size()),ne=n*out;
+      const auto idx=opts.liteca_phase_io?liteca::sample_even_rows(0,n,n):rows_to_fit;
+      Device<B> out_sample,in_sample,res_sample,bank_sample;
+      const B *ho=compact_out.get()+start,*hi=compact_in.get()+start;
+      const B *ra=nullptr,*rb=h[1]->residual.get()+start;
+      if(opts.liteca_phase_io){
+        out_sample=sample_rows(ho,rows_to_fit,s);
+        in_sample=sample_rows(hi,rows_to_fit,s);
+        res_sample=sample_rows(rb,rows_to_fit,s);
+        bank_sample=sample_rows(h[1]->banks.get()+bank_start,rows_to_fit,s);
+        ho=out_sample.get();hi=in_sample.get();
+        ra=expired[m].residual.get();rb=res_sample.get();
+      }else ra=h[0]->residual.get()+start;
       Device<std::int32_t> d_idx(idx.size());d_idx.copy(idx.data(),s);
       Device<float> hs(size(n,wide)),delta(size(n,wide)),jvp(size(rank+1,ne));
       auto head=upload<float>(ws,std::string("post_adapter.final_linear_")+(m?"audio":"video")+".weight",{out,wide},s);
-      liteca::gather_rows_bf16_to_f32(compact_out.get()+start,d_idx.get(),hs.get(),n,wide,s);
+      liteca::gather_rows_bf16_to_f32(ho,d_idx.get(),hs.get(),n,wide,s);
       for(int k=0;k<=rank;++k){
         if(k<rank){
-          const B* srcs[]{h[0]->banks.get()+bank_start+std::size_t(k)*modal_elems,h[1]->banks.get()+bank_start+std::size_t(k)*modal_elems};
+          const auto off=bank_start+std::size_t(k)*modal_elems;
+          const B* srcs[]{opts.liteca_phase_io?expired[m].banks.get():h[0]->banks.get()+off,
+                          opts.liteca_phase_io?bank_sample.get():h[1]->banks.get()+off};
           const float a[]{float(w[0]*(alpha[k]-h[0]->alpha[k])),float(w[1]*(alpha[k]-h[1]->alpha[k]))};
           liteca::gather_linear_bf16_to_f32(srcs,a,2,d_idx.get(),delta.get(),n,wide,s);
         }else{
-          const B* srcs[]{compact_out.get()+start,compact_in.get()+start,h[0]->residual.get()+start,h[1]->residual.get()+start};
+          const B* srcs[]{ho,hi,ra,rb};
           const float a[]{1.f,-1.f,float(-w[0]),float(-w[1])};
           liteca::gather_linear_bf16_to_f32(srcs,a,4,d_idx.get(),delta.get(),n,wide,s);
         }
@@ -309,7 +385,7 @@ struct MagiLiteCa {
     }
     if(!ready){
       gate_samples.insert(gate_samples.end(),gate_stats.begin(),gate_stats.end());
-      if(!opts.liteca_hybrid&&gate_samples.size()>=size(opts.liteca_warmup,feature_dim))init_basis(s);
+      if(!opts.liteca_hybrid&&!opts.liteca_phase_io&&gate_samples.size()>=size(opts.liteca_warmup,feature_dim))init_basis(s);
       return; // bank basis cannot be retroactively applied to earlier anchors
     }
     if(forecast_ready){
@@ -318,12 +394,20 @@ struct MagiLiteCa {
       std::fprintf(stderr,"magi2 LiteCa anchor %d: video error %.4f audio error %.4f guard=%s\n",
                    step+1,err[0],err[1],guard_ok?"pass":"full");
     }else guard_ok=false;
-    gather(states,compact_out.get(),s);
+    if(opts.liteca_phase_io)gather(states,compact_in.get(),s);
+    else gather(states,compact_out.get(),s);
     const auto alpha=observe_alpha();
     fit(ws,step,alpha,s);
     auto& slot=history[next];slot.step=step;slot.alpha=alpha;
-    liteca::residual_diff_bf16(compact_out.get(),compact_in.get(),slot.residual.get(),elems,s);
+    // The independent elementwise residual kernel supports an in-place difference.
+    liteca::residual_diff_bf16(compact_out.get(),compact_in.get(),
+        opts.liteca_phase_io?compact_in.get():slot.residual.get(),elems,s);
+    if(opts.liteca_phase_io){
+      slot.residual=std::move(compact_in);
+      slot.banks=std::move(compact_out);
+    }
     convert(accum.get(),slot.banks.get(),accum.n,s);
+    if(opts.liteca_phase_io)accum=Device<float>();
     CUDA_CHECK(cudaMemcpyAsync(last_velocity.get(),out,last_velocity.n*sizeof(float),cudaMemcpyDeviceToDevice,s));
     next=1-next;recorded=std::min(2,recorded+1);
   }

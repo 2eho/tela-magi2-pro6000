@@ -8,12 +8,18 @@
     "DENSE_FP4": 1,
     "PREFETCH": 1
   },
+  "host_by_preset": {
+    "grouped-av": { "layers": 24, "reserve_gib": 5, "touch_dense_seconds": 0.37 }
+  },
   "experimental": {
+    "av-step2": { "LITECA": 1, "LITECA_RANK": 1, "LITECA_STEP_CLOCK": 1, "LITECA_PHASE_IO": 1, "LITECA_AUDIO_ERROR": 0.20, "LITECA_TAIL": 2 },
+    "av-step2-mix": { "LITECA": 1, "LITECA_RANK": 1, "LITECA_STEP_CLOCK": 1, "LITECA_PHASE_IO": 1, "LITECA_AUDIO_ERROR": 0.20, "LITECA_TAIL": 2, "LITECA_AUDIO_MIX": 0.50 },
     "hybrid-trial": { "LITECA": 1, "LITECA_HYBRID": 1, "LITECA_RANK": 2, "LITECA_AUDIO_MIX": 0.50, "LITECA_AUDIO_ERROR": 0.20, "LITECA_TAIL": 5 },
     "hybrid-tail2": { "LITECA": 1, "LITECA_HYBRID": 1, "LITECA_RANK": 2, "LITECA_AUDIO_MIX": 0.50, "LITECA_AUDIO_ERROR": 0.20, "LITECA_TAIL": 2 },
     "hybrid-step2": {"LITECA": 1, "LITECA_HYBRID": 1, "LITECA_RANK": 2, "LITECA_AUDIO_MIX": 0.5, "LITECA_AUDIO_ERROR": 0.2, "LITECA_TAIL": 2, "LITECA_STEP_CLOCK": 1}
   },
   "presets": {
+    "grouped-av": { "CACHE_GIB": 82, "DENSE_CACHE_MIB": 2048, "EXPERT_GROUP": 32, "EXPERT_CHUNK": 1024, "ROW_CHUNK": 4096, "FUSED_EXPERT_IO": 1, "GROUP_QUANT": 1 },
     "original-order": { "EXPERT_GROUP": 16, "EXPERT_CHUNK": 256, "ROW_CHUNK": 1024, "FUSED_EXPERT_IO": 0, "GROUP_QUANT": 0 },
     "fast": { "EXPERT_GROUP": 32, "EXPERT_CHUNK": 1024, "ROW_CHUNK": 4096, "FUSED_EXPERT_IO": 1, "GROUP_QUANT": 0 },
     "grouped": { "EXPERT_GROUP": 32, "EXPERT_CHUNK": 1024, "ROW_CHUNK": 4096, "FUSED_EXPERT_IO": 1, "GROUP_QUANT": 1 }

@@ -244,10 +244,20 @@ def run(args):
         raise ValueError("require-skip needs --liteca and a positive skip limit")
     if args.liteca_hybrid and (not args.liteca or args.liteca_max_skip > 1):
         raise ValueError("hybrid LiteCa requires --liteca and at most one consecutive skip")
-    if args.liteca_step_clock and not args.liteca_hybrid:
-        raise ValueError("LiteCa step clock requires --liteca-hybrid")
-    if not args.liteca_hybrid and args.liteca_audio_mix != 1:
-        raise ValueError("audio mixing requires --liteca-hybrid")
+    if args.liteca_step_clock and not args.liteca:
+        raise ValueError("LiteCa step clock requires --liteca")
+    if args.liteca_phase_io and (not args.liteca or args.liteca_hybrid or args.liteca_rank != 1):
+        raise ValueError("phased I/O requires --liteca --liteca-rank 1 without hybrid mode")
+    if not (args.liteca_hybrid or args.liteca_phase_io) and args.liteca_audio_mix != 1:
+        raise ValueError("audio mixing requires hybrid or phased LiteCa")
+    if not 0 <= args.dense_cache_mib <= 4096 or (args.dense_cache_mib and not args.dense_fp4):
+        raise ValueError("dense cache requires dense FP4 and 0..4096 MiB")
+    if not 2 <= args.host_reserve_gib <= 65536 or (
+        args.touch_dense_seconds and not 0.1 <= args.touch_dense_seconds <= 60
+    ):
+        raise ValueError("invalid host reserve or refresh interval")
+    if (args.touch_dense_seconds or args.host_reserve_gib != 8) and not args.host_layers:
+        raise ValueError("custom RAM settings require --host-layers")
     if args.liteca:
         if not (3 <= args.liteca_warmup <= 8 and 2 <= args.liteca_refresh <= 5
                 and 1 <= args.liteca_rank <= 3 and 0 <= args.liteca_max_skip <= 2
@@ -277,10 +287,10 @@ def run(args):
     # Source/config/shard identities are recorded. The codec weights themselves
     # are not hashed; do not replace checkpoint files in a resumable job.
     identity = {k:v for k,v in vars(args).items() if k not in ("fn","resume","output","workdir")}
-    for key in ("layer_cache", "host_layers", "group_quant"):
+    for key in ("layer_cache", "host_layers", "group_quant", "dense_cache_mib", "touch_dense_seconds", "liteca_phase_io"):
         if not identity[key]: identity.pop(key)
     identity.pop("liteca_require_skip", None)  # Only affects when to abort a benchmark.
-    for key, default in (("liteca_hybrid", False), ("liteca_step_clock", False), ("liteca_tail", 1), ("liteca_audio_mix", 1.0)):
+    for key, default in (("host_reserve_gib", 8), ("liteca_hybrid", False), ("liteca_step_clock", False), ("liteca_tail", 1), ("liteca_audio_mix", 1.0)):
         if identity[key] == default: identity.pop(key)
     identity["checkpoint"] = checkpoint
     identity["config_sha256"] = hashlib.sha256(Path(args.config).read_bytes()).hexdigest()
@@ -333,6 +343,8 @@ def run(args):
     env["TELA_MAGI2_CACHE_RESERVE_GIB"] = str(args.cache_reserve_gib)
     env["TELA_MAGI2_LITECA"] = "1" if args.liteca else "0"
     env["TELA_MAGI2_LITECA_REQUIRE_SKIP"] = "1" if args.liteca_require_skip else "0"
+    env["TELA_MAGI2_DENSE_CACHE_MIB"] = str(args.dense_cache_mib)
+    env["TELA_MAGI2_LITECA_PHASE_IO"] = "1" if args.liteca_phase_io else "0"
     env["TELA_MAGI2_LITECA_STEP_CLOCK"] = "1" if args.liteca_step_clock else "0"
     env["TELA_MAGI2_LITECA_HYBRID"] = "1" if args.liteca_hybrid else "0"
     for label in ["warmup","refresh","rank","max_skip","video_error","audio_error","cache_gib","tail","audio_mix"]:
@@ -377,7 +389,8 @@ def run(args):
             wrapper = []
             if args.host_layers:
                 wrapper = [sys.executable, str(Path(script).with_name("host_cache.py")), args.index,
-                           "--config", args.config, "--target-layers", str(args.host_layers), "--"]
+                           "--config", args.config, "--target-layers", str(args.host_layers),
+                           "--reserve", str(args.host_reserve_gib), "--touch-dense-seconds", str(args.touch_dense_seconds), "--"]
             execute("sample",[*wrapper, args.native_bin, args.config, "{index}" if wrapper else args.index,
                         str(prepared), str(temp), "--sample", str(m["video_rows"]), str(m["audio_rows"]),
                         str(m["locked_video_rows"]), str(m["valid_rows"]), str(args.device)],env)
@@ -435,7 +448,10 @@ def main():
     both.add_argument("--no-step-checkpoints", action="store_true", help="disable per-Euler-step resumable latent files")
     both.add_argument("--resume", action="store_true", help="resume a matching interrupted job")
     both.add_argument("--layer-cache", action="store_true", help="preload whole routed NVFP4 expert layers, coldest first, within --cache-gib")
-    both.add_argument("--host-layers", type=int, default=0, help="Linux only. Target total MoE shards in RAM including those in /dev/shm, with an 8 GiB guard")
+    both.add_argument("--host-layers", type=int, default=0, help="Linux only. Target total MoE shards in RAM including those in /dev/shm")
+    both.add_argument("--host-reserve-gib", type=float, default=8, help="minimum available RAM after placement")
+    both.add_argument("--touch-dense-seconds", type=float, default=0, help="refresh shared file-backed dense pages at this interval")
+    both.add_argument("--dense-cache-mib", type=int, default=0, help="separate VRAM budget for packed non-MoE MLPs")
     both.add_argument("--group-quant", action="store_true", help="quantize all active rows per expert group together, requires --fused-experts")
     both.add_argument("--cache-gib", type=int, default=0, help="opt into a stable packed expert VRAM cache (requires --native-fp4)")
     both.add_argument("--prefetch", action="store_true", help="opt into unvalidated pinned double-buffer expert prefetch")
@@ -450,9 +466,10 @@ def main():
     both.add_argument("--liteca", action="store_true", help="opt-in experimental mHC-aware LiteCa step caching")
     both.add_argument("--liteca-require-skip", action="store_true", help="benchmark only, fail when no skip is possible")
     both.add_argument("--liteca-hybrid", action="store_true", help="experimental audio mHC plus last full video velocity, requires --liteca")
-    both.add_argument("--liteca-step-clock", action="store_true", help="hybrid only, use Tela step-index weights for fit and forecast")
+    both.add_argument("--liteca-step-clock", action="store_true", help="use Tela step-index weights for fit and forecast")
+    both.add_argument("--liteca-phase-io", action="store_true", help="phase rank-1 full LiteCa storage across projection and transformer passes")
     both.add_argument("--liteca-tail", type=int, default=1, help="number of final full steps")
-    both.add_argument("--liteca-audio-mix", type=float, default=1., help="hybrid audio forecast weight in (0,1]")
+    both.add_argument("--liteca-audio-mix", type=float, default=1., help="hybrid or phased audio forecast weight in (0,1]")
     both.add_argument("--liteca-warmup", type=int, default=4, help="full steps used to observe actual mHC gates")
     both.add_argument("--liteca-refresh", type=int, default=3, help="periodic full-anchor interval")
     both.add_argument("--liteca-rank", type=int, default=2, help="number of low-rank gate correction banks")
