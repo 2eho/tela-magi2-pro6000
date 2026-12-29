@@ -222,6 +222,8 @@ __global__ void repack_native(const std::uint32_t* q,const std::uint32_t* sc,
 struct NativeFp4 {
   Device<std::uint8_t> mem;
   linear::Weight w{};
+  NativeFp4(int rows,int cols,std::uint8_t* storage)
+      : w(linear::nvfp4::place_weight(storage,rows,cols,0,false)) {}
   NativeFp4(int rows,int cols,bool enabled):mem(enabled?linear::nvfp4::weight_bytes(rows,cols,false):0){
     if(enabled)w=linear::nvfp4::place_weight(mem.get(),rows,cols,0,false);
   }
@@ -662,7 +664,18 @@ __global__ void scatter_expert(float* acc,const B* out,const std::int32_t* tok,c
     const auto r=i/d,j=i%d;acc[std::size_t(tok[r])*d+j]+=wt[dst[r]]*f(out[i]);
   }
 }
-struct ExpertRows { std::size_t begin;int n; };
+struct ExpertRows { std::size_t begin;int n,base,padded; };
+#include "models/magi2/packed_io.cuh"
+// Scale layout requires four-row alignment and the parent stride.
+linear::Coded coded_rows(linear::Coded x,int start,int n) {
+  if(start<0 || start%4 || n<=0 || n>x.rows-start || x.cols%64)
+    throw std::invalid_argument("invalid grouped NVFP4 row span");
+  x.codes=static_cast<const std::uint8_t*>(x.codes)+size(start,x.cols/2);
+  x.scale+=start;
+  x.block_scale+=std::size_t(start)*sizeof(std::uint32_t);
+  x.rows=n;
+  return x;
+}
 __global__ void batch_gather_experts(const B* head,const std::int32_t* tok,const ExpertRows* jobs,B* input,int chunk,int d){
   const int j=int(blockIdx.y),n=jobs[j].n;
   for(std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<std::size_t(n)*d;i+=std::size_t(gridDim.x)*blockDim.x)
@@ -743,6 +756,9 @@ struct ExpertSlot {
   Device<B> wi,wo;
   NativeFp4 native_gu,native_dw;
   gpu::Event ready,consumed;
+  // Immutable slots live in a request-owned allocation. No per-bank events.
+  ExpertSlot(int d,int f,std::uint8_t* gu,std::uint8_t* dw)
+      : native_gu(2*f,d,gu),native_dw(d,f,dw) {}
   ExpertSlot(int d,int f,bool fp4,bool enabled)
     :wi(enabled&&!fp4?size(2*f,d):0),wo(enabled&&!fp4?size(d,f):0),
      native_gu(2*f,d,fp4&&enabled),native_dw(d,f,fp4&&enabled),
@@ -814,6 +830,10 @@ struct BatchIo {
 // The reserve is a guard rather than a guarantee against later OOMs.
 struct NativeCache {
   std::uint64_t capacity{},reserve{},used{},hits{},misses{},quota{},dma_bytes{},dma_batches{};
+  os::AsyncPrefaulter host_reader;
+  Device<std::uint8_t> resident_storage;
+  Device<B> grouped_output;
+  std::unordered_map<int,std::vector<ExpertSlot>> resident_layers;
   int planned_group=0;
   bool planned_prefetch=false;
 
@@ -932,6 +952,7 @@ struct NativeCache {
     return ptr;
   }
 };
+#include "models/magi2/resident_impl.cuh"
 void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string& p,
                     const B* split,B* routed,int rows,int chunk,bool native_fp4,bool prefetch,int batch_size,int layer,NativeCache* cache,const ForwardOptions& opts,S s){
   const int e=a.experts_per_head, heads=a.expert_heads,d=a.expert_input_width(),
@@ -952,15 +973,32 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
                           opts.assumed_pcie_gbps,opts.assumed_fp4_tflops);
     batch_size=cache->planned_group;prefetch=cache->planned_prefetch;
   }
+  ExpertSlot* resident_slots=nullptr;
+  if(opts.layer_cache){
+    if(!cache)throw std::logic_error("magi2 resident weights require a request cache");
+    const auto it=cache->resident_layers.find(layer);
+    if(it!=cache->resident_layers.end()){
+      resident_slots=it->second.data();
+      prefetch=false; // No copies, overwrites or event dependencies for immutable weights.
+    }
+  }
   const auto gu_elems=size(2*fdim,d),dw_elems=size(d,fdim),max_elems=std::max(gu_elems,dw_elems);
   bool fused=opts.fused_expert_io&&batch_size>1;
-  if(fused){
+  B* pair_output=cache?cache->grouped_output.get():nullptr;
+  if(pair_output&&cache->grouped_output.n<product(size(rows,k),d))
+    throw std::runtime_error("magi2 grouped output workspace too small");
+  if(fused&&!pair_output){
     std::size_t free{},total{};CUDA_CHECK(cudaMemGetInfo(&free,&total));
     const auto bytes=product(product(size(rows,k),d),sizeof(B));
     if(free<=opts.cache_reserve_bytes||bytes>free-opts.cache_reserve_bytes)fused=false;
   }
-  Device<B> pair_output(fused?product(size(rows,k),d):0);
+  Device<B> transient_output(fused&&!pair_output?product(size(rows,k),d):0);
+  if(!pair_output)pair_output=transient_output.get();
+  if(opts.group_quant && (!fused || chunk%4 || d%64 || fdim%64))
+    throw std::runtime_error("magi2 group quantization requires active fused IO, enough VRAM and chunk divisible by four");
   Device<ExpertRows> row_jobs(fused?batch_size:0);
+  Device<int2> packed_map(opts.group_quant?size(chunk,batch_size):0);
+  using Pair = __nv_bfloat162;
   std::vector<std::unique_ptr<std::vector<ExpertRows>>> pending_rows;
   Device<B> head(size(rows,d)),
             inputs(product(size(chunk,d),batch_size)),tmp(product(size(chunk,2*fdim),batch_size)),
@@ -979,7 +1017,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
   ExpertSlot slot0(d,fdim,native_fp4,true),slot1(d,fdim,native_fp4,prefetch);
   ExpertSlot* slots[2]{&slot0,&slot1};
   std::vector<std::unique_ptr<ExpertSlot>> grouped_slots;
-  if(batch_size>1)for(int i=0;i<batch_size*(prefetch?2:1);++i)
+  if(batch_size>1&&!resident_slots)for(int i=0;i<batch_size*(prefetch?2:1);++i)
     grouped_slots.push_back(std::make_unique<ExpertSlot>(d,fdim,true,true));
   std::vector<bool> grouped_used(grouped_slots.size(),false);
   using Job=linear::nvfp4::GroupedJob;
@@ -1003,7 +1041,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
   Device<std::uint8_t> act_codes(product(act_stride,batch_size));
   if(batch_size>1){
     if(!cache)throw std::runtime_error("magi2 batch streaming requires request context");
-    if(!cache->batch_io||cache->batch_io->max_jobs<2*batch_size)
+    if(!resident_slots&&(!cache->batch_io||cache->batch_io->max_jobs<2*batch_size))
       cache->batch_io=std::make_unique<BatchIo>(batch_size,d,fdim);
   }
   auto guard=tela::ScopeGuard([&]{
@@ -1029,7 +1067,8 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
   std::vector<std::int32_t> host_counts(all_counts.n);
   CUDA_CHECK(cudaMemcpyAsync(host_counts.data(),all_counts.get(),all_counts.n*sizeof(std::int32_t),cudaMemcpyDeviceToHost,s));
   CUDA_CHECK(cudaStreamSynchronize(s)); // one host schedule boundary for all heads
-  const auto admission=(native_fp4&&cache)?cache->select(layer,host_counts,d,fdim):std::vector<bool>{};
+  const auto admission=(native_fp4&&cache&&!opts.layer_cache)?
+      cache->select(layer,host_counts,d,fdim):std::vector<bool>{};
   bool slot_used[2]{false,false};
   for(int h=0;h<heads;++h){
     gather_head<<<grids(head.n),k_threads,0,s>>>(split,head.get(),mid,d,h,head.n);launch_check();
@@ -1050,17 +1089,26 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
         const int count=int(std::min<std::size_t>(batch_size,active.size()-base));
         std::vector<ExpertSlot*> batch(count);
         S target=prefetch?copy_stream:s;
+        // One fence per streamed group.
+        const auto ring=prefetch?batch_no%2:0;
+        auto* fence=opts.layer_cache&&prefetch?slots[ring]:nullptr;
+        if(fence&&slot_used[ring])fence->consumed.wait_on(target);
         std::size_t max_count=0;
         std::vector<std::pair<std::size_t,ExpertSlot*>> fresh_bank;
         fresh_bank.reserve(count);
         for(int j=0;j<count;++j){
           const int expert=active[base+j];const auto bank=std::size_t(h)*e+expert;
           bool fresh=false;
-          auto* slot=cache?cache->lookup(layer,bank,d,fdim,admission[bank],fresh):nullptr;
+          ExpertSlot* slot=nullptr;
+          if(resident_slots){
+            slot=resident_slots+bank;
+            ++cache->hits;
+          }else if(opts.layer_cache)++cache->misses;
+          else slot=cache->lookup(layer,bank,d,fdim,admission[bank],fresh);
           if(!slot){
-            const auto ix=(prefetch?batch_no%2:0)*batch_size+j;
+            const auto ix=ring*batch_size+j;
             slot=grouped_slots[ix].get();
-            if(prefetch&&grouped_used[ix])slot->consumed.wait_on(target);
+            if(prefetch&&!fence&&grouped_used[ix])slot->consumed.wait_on(target);
             grouped_used[ix]=true;
             fresh=true;
           }
@@ -1068,30 +1116,51 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
           if(fresh)fresh_bank.push_back({bank,slot});
           max_count=std::max(max_count,offsets[expert+1]-offsets[expert]);
         }
-        const auto bytes=cache->batch_io->load(gu,dw,fresh_bank,target,uploader);
+        const auto bytes=fresh_bank.empty()?0:cache->batch_io->load(gu,dw,fresh_bank,target,uploader);
         cache->dma_bytes+=bytes;if(bytes)++cache->dma_batches;
-        for(const auto& [bank,slot]:fresh_bank){(void)bank;slot->ready.record(target);}
-        if(prefetch)for(auto* slot:batch)slot->ready.wait_on(s);
+        if(fence){
+          fence->ready.record(target);
+          fence->ready.wait_on(s);
+        }else{
+          for(const auto& [bank,slot]:fresh_bank){(void)bank;slot->ready.record(target);}
+          if(prefetch)for(auto* slot:batch)slot->ready.wait_on(s);
+        }
         // All jobs in a round run in one up and one down CTA schedule.
         // Each expert retains independent scale and input quantization.
         for(std::size_t done=0;done<max_count;done+=chunk){
           std::vector<int> ns(count,0);
+          int packed_rows=0;
           if(fused){
             auto desc=std::make_unique<std::vector<ExpertRows>>(batch_size);
             for(int j=0;j<count;++j){
               const int expert=active[base+j];const auto first=offsets[expert]+done,end=offsets[expert+1];
               const int n=first<end?int(std::min<std::size_t>(chunk,end-first)):0;
-              (*desc)[j]={first,n};
+              const int padded=opts.group_quant?((n+3)&~3):n;
+              (*desc)[j]={first,n,opts.group_quant?packed_rows:j*chunk,padded};
+              packed_rows+=padded;
             }
             pending_rows.push_back(std::move(desc));row_jobs.copy(pending_rows.back()->data(),s);
-            batch_gather_experts<<<dim3(grids(size(chunk,d)),count),k_threads,0,s>>>(head.get(),
-                  route.pair_token,row_jobs.get(),inputs.get(),chunk,d);launch_check();
+            if(opts.group_quant){
+              map_expert_rows<<<count,k_threads,0,s>>>(row_jobs.get(),route.pair_token,route.pair_dst,
+                  packed_map.get());
+              launch_check();
+              move_expert_rows<false><<<std::min(65535,packed_rows),k_threads,0,s>>>(
+                  reinterpret_cast<const Pair*>(head.get()),reinterpret_cast<Pair*>(inputs.get()),
+                  packed_map.get(),packed_rows,d/2);
+            }else batch_gather_experts<<<dim3(grids(size(chunk,d)),count),k_threads,0,s>>>(head.get(),
+                  route.pair_token,row_jobs.get(),inputs.get(),chunk,d);
+            launch_check();
           }
           auto launch=[&](bool down){
             auto desc=std::make_unique<Schedule>();
             desc->jobs.resize(batch_size);
             desc->tile_offsets.resize(batch_size+1);
             int jobs=0,tiles=0;
+            linear::Coded packed_group{};
+            if(opts.group_quant){
+              packed_group=linear::nvfp4::quantize(linear::Input::plain,down?activated.get():inputs.get(),
+                  packed_rows,down?fdim:d,act_codes.get(),s);
+            }
             for(int j=0;j<count;++j){
               const int expert=active[base+j];
               const auto begin=offsets[expert]+done,end=offsets[expert+1];
@@ -1099,13 +1168,15 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
               const int n=int(std::min<std::size_t>(chunk,end-begin));
               ns[j]=n;
               const int kcols=down?fdim:d,ncols=down?d:2*fdim;
-              B* x=down?activated.get()+size(j*chunk,fdim):inputs.get()+size(j*chunk,d);
-              B* y=down?outputs.get()+size(j*chunk,d):tmp.get()+size(j*chunk,2*fdim);
+              const int first=opts.group_quant?(*pending_rows.back())[j].base:j*chunk;
+              B* x=down?activated.get()+size(first,fdim):inputs.get()+size(first,d);
+              B* y=down?outputs.get()+size(first,d):tmp.get()+size(first,2*fdim);
               if(!down&&!fused){
                 const auto elements=size(n,d);
                 gather_expert<<<grids(elements),k_threads,0,s>>>(head.get(),route.pair_token+begin,x,d,elements);launch_check();
               }
-              auto coded=linear::nvfp4::quantize(linear::Input::plain,x,n,kcols,
+              auto coded=opts.group_quant?coded_rows(packed_group,first,n):
+                  linear::nvfp4::quantize(linear::Input::plain,x,n,kcols,
                       act_codes.get()+act_stride*j,s,0,nullptr,linear::Path::base);
               const auto& weight=down?batch[j]->native_dw.w:batch[j]->native_gu.w;
               desc->jobs[jobs]={coded,weight,y};
@@ -1120,24 +1191,35 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
             linear::nvfp4::grouped_multiply(job_device.get(),job_offsets.get(),jobs,tiles,s);
           };
           launch(false);
-          if(fused){
+          if(opts.group_quant){
+            packed_swiglu7<<<std::min(65535,packed_rows),k_threads,0,s>>>(
+                reinterpret_cast<const Pair*>(tmp.get()),reinterpret_cast<Pair*>(activated.get()),
+                packed_map.get(),packed_rows,fdim/2);launch_check();
+          }else if(fused){
             batch_swiglu7<<<dim3(grids(size(chunk,fdim)),count),k_threads,0,s>>>(tmp.get(),activated.get(),
                          row_jobs.get(),chunk,fdim);launch_check();
           }else for(int j=0;j<count;++j)if(ns[j])swiglu(tmp.get()+size(j*chunk,2*fdim),
                      activated.get()+size(j*chunk,fdim),ns[j],fdim,s);
           launch(true);
-          if(fused){
+          if(opts.group_quant){
+            move_expert_rows<true><<<std::min(65535,packed_rows),k_threads,0,s>>>(
+                reinterpret_cast<const Pair*>(outputs.get()),reinterpret_cast<Pair*>(pair_output),
+                packed_map.get(),packed_rows,d/2);launch_check();
+          }else if(fused){
             batch_scatter_pairs<<<dim3(grids(size(chunk,d)),count),k_threads,0,s>>>(outputs.get(),
-                 route.pair_dst,row_jobs.get(),pair_output.get(),chunk,d);launch_check();
+                 route.pair_dst,row_jobs.get(),pair_output,chunk,d);launch_check();
           }else for(int j=0;j<count;++j)if(ns[j]){
             const auto begin=offsets[active[base+j]]+done;const auto n_d=size(ns[j],d);
             scatter_expert<<<grids(n_d),k_threads,0,s>>>(acc.get(),outputs.get()+size(j*chunk,d),
                     route.pair_token+begin,route.pair_dst+begin,prob.get()+h*pairs,d,n_d);launch_check();
           }
         }
-        if(prefetch)for(auto* slot:batch)slot->consumed.record(s);
+        if(fence){
+          fence->consumed.record(s);
+          slot_used[ring]=true;
+        }else if(prefetch)for(auto* slot:batch)slot->consumed.record(s);
       }
-      if(fused)combine_pair_outputs<<<grids(acc.n),k_threads,0,s>>>(pair_output.get(),prob.get()+h*pairs,routed,mid,d,h,k,acc.n);
+      if(fused)combine_pair_outputs<<<grids(acc.n),k_threads,0,s>>>(pair_output,prob.get()+h*pairs,routed,mid,d,h,k,acc.n);
       else store_head<<<grids(acc.n),k_threads,0,s>>>(acc.get(),routed,mid,d,h,acc.n);
       launch_check();
       continue;
@@ -1346,14 +1428,19 @@ static void forward_impl(const ArchConfig& a,const Safetensors& ws,const Forward
   if(liteca_cache)liteca_cache->finish(ws,states.get(),output,step,stream);
   CUDA_CHECK(cudaStreamSynchronize(stream));
 }
-void forward_streamed(const ArchConfig& a,const Safetensors& ws,const ForwardInput& in,float* output,
-                       cudaStream_t stream,const ForwardOptions& opts){
-  NativeCache cache(opts.native_experts_fp4?opts.expert_cache_bytes:0,opts.cache_reserve_bytes,a.moe_layers.size());
+static void run_forward(const ArchConfig& a,const Safetensors& ws,const ForwardInput& in,float* output,
+                        cudaStream_t stream,const ForwardOptions& opts,NativeCache& cache){
   if(opts.spectral_scale)throw std::runtime_error("Spectral Tracing requires prepared AV sequence sampling");
   if(opts.liteca)throw std::runtime_error("LiteCa requires sampling across multiple steps");
   if(opts.start_step||opts.on_step)throw std::runtime_error("step checkpointing requires sampling");
   if(opts.video_window_rows||opts.adaptive_attention||opts.fp4_attention)throw std::runtime_error("sparse attention requires prepared sampling counts");
+  stage_resident_layers(a,ws,opts,cache,in.rows);
   forward_impl(a,ws,in,output,stream,opts,&cache,nullptr);
+}
+void forward_streamed(const ArchConfig& a,const Safetensors& ws,const ForwardInput& in,float* output,
+                       cudaStream_t stream,const ForwardOptions& opts){
+  NativeCache cache(opts.native_experts_fp4?opts.expert_cache_bytes:0,opts.cache_reserve_bytes,a.moe_layers.size());
+  run_forward(a,ws,in,output,stream,opts,cache);
 }
 namespace {
 __global__ void sampling_times(float* time,int valid,int dim,int video_rows,int audio_rows,
@@ -1436,8 +1523,10 @@ void sample_range(const ArchConfig& a,const Safetensors& ws,const ForwardInput& 
     if(checkpoints&&opts.on_step)opts.on_step(i+1,output,n,stream);
     if(opts.verbose){
       std::fprintf(stderr,"magi2 sampler step %d/%d complete (%d rows)\n",i+1,a.inference_steps,initial.rows);
-      if(cache.capacity)std::fprintf(stderr,"magi2 persistent NVFP4 expert cache: %.3f GiB, %zu banks, hits=%llu misses=%llu\n",
+      if(cache.capacity&&!opts.layer_cache)std::fprintf(stderr,"magi2 persistent NVFP4 expert cache: %.3f GiB, %zu banks, hits=%llu misses=%llu\n",
          double(cache.used)/(1ull<<30),cache.entries.size(),(unsigned long long)cache.hits,(unsigned long long)cache.misses);
+      if(opts.layer_cache)std::fprintf(stderr,"magi2 resident banks hit=%llu streamed=%llu (cumulative)\n",
+         static_cast<unsigned long long>(cache.hits),static_cast<unsigned long long>(cache.misses));
       std::fprintf(stderr,"magi2 packed DMA logical source %.2f GiB, %llu batch submissions (cumulative)\n",
          double(cache.dma_bytes)/(1ull<<30),(unsigned long long)cache.dma_batches);
     }
@@ -1493,8 +1582,9 @@ void spectral_coarse_run(const ArchConfig& a,const Safetensors& ws,const Forward
 }
 } // namespace
 
-void sample_streamed(const ArchConfig& a,const Safetensors& ws,const ForwardInput& initial,
-                     SampleCounts counts,float* output,cudaStream_t stream,const ForwardOptions& opts){
+static void run_sample(const ArchConfig& a,const Safetensors& ws,const ForwardInput& initial,
+                       SampleCounts counts,float* output,cudaStream_t stream,const ForwardOptions& opts,
+                       NativeCache& cache){
   if(initial.rows<=0||initial.valid<1||initial.valid>initial.rows||
      initial.modality.size()!=std::size_t(initial.rows)||!initial.latents||!output||
      counts.video_rows<=0||counts.audio_rows<0||counts.video_rows>initial.valid||
@@ -1511,7 +1601,7 @@ void sample_streamed(const ArchConfig& a,const Safetensors& ws,const ForwardInpu
   const int width=std::max(a.video_channels,a.audio_channels);
   const auto n=size(initial.rows,width);
   if(output!=initial.latents)CUDA_CHECK(cudaMemcpyAsync(output,initial.latents,n*sizeof(float),cudaMemcpyDeviceToDevice,stream));
-  NativeCache cache(opts.native_experts_fp4?opts.expert_cache_bytes:0,opts.cache_reserve_bytes,a.moe_layers.size());
+  stage_resident_layers(a,ws,opts,cache,initial.rows);
   int start=opts.start_step;float aligned=-1.f;
   if(opts.spectral_scale!=0.f){
     if(!std::isfinite(opts.spectral_scale)||opts.spectral_scale<0.35f||opts.spectral_scale>=1.f||
@@ -1539,5 +1629,54 @@ void sample_streamed(const ArchConfig& a,const Safetensors& ws,const ForwardInpu
     }
   }
   sample_range(a,ws,initial,counts,output,stream,opts,cache,start,a.inference_steps,aligned,true,true);
+}
+void sample_streamed(const ArchConfig& a,const Safetensors& ws,const ForwardInput& initial,
+                     SampleCounts counts,float* output,cudaStream_t stream,const ForwardOptions& opts){
+  NativeCache cache(opts.native_experts_fp4?opts.expert_cache_bytes:0,opts.cache_reserve_bytes,a.moe_layers.size());
+  run_sample(a,ws,initial,counts,output,stream,opts,cache);
+}
+
+struct ResidentBatch::Impl {
+  const ArchConfig& arch;
+  const Safetensors& weights;
+  cudaStream_t stream;
+  const ForwardOptions opts;
+  NativeCache cache;
+  int device{};
+  bool ready = true;
+  Impl(const ArchConfig& a,const Safetensors& ws,cudaStream_t s,const ForwardOptions& options)
+      : arch(a),weights(ws),stream(s),opts(options),
+        cache(opts.expert_cache_bytes,opts.cache_reserve_bytes,a.moe_layers.size()){
+    if(!opts.layer_cache||opts.on_step||opts.start_step)
+      throw std::invalid_argument("magi2 batches require whole-layer cache without step checkpoints");
+    CUDA_CHECK(cudaGetDevice(&device));
+  }
+  void begin(){
+    int current{};
+    CUDA_CHECK(cudaGetDevice(&current));
+    if(!ready||current!=device)throw std::runtime_error("magi2 batch unavailable or wrong device");
+    ready=false;  // A failed load or inference cannot be reused.
+    cache.hits=cache.misses=cache.dma_bytes=cache.dma_batches=0;
+  }
+  void finish(){
+    cache.reset_sequence();
+    cache.batch_io.reset();
+    ready=true;
+  }
+};
+ResidentBatch::ResidentBatch(const ArchConfig& a,const Safetensors& w,cudaStream_t s,const ForwardOptions& o)
+    : impl_(std::make_unique<Impl>(a,w,s,o)) {}
+ResidentBatch::~ResidentBatch()=default;
+void ResidentBatch::forward(const ForwardInput& in,float* output){
+  auto& r=*impl_;
+  r.begin();
+  run_forward(r.arch,r.weights,in,output,r.stream,r.opts,r.cache);
+  r.finish();
+}
+void ResidentBatch::sample(const ForwardInput& in,SampleCounts counts,float* output){
+  auto& r=*impl_;
+  r.begin();
+  run_sample(r.arch,r.weights,in,counts,output,r.stream,r.opts,r.cache);
+  r.finish();
 }
 } // namespace tela::models::magi2

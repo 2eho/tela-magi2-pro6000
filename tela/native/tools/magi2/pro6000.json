@@ -1,0 +1,16 @@
+{
+  "host_layers": 23,
+  "base": {
+    "CACHE_GIB": 88,
+    "CACHE_RESERVE_GIB": 4,
+    "LAYER_CACHE": 1,
+    "NATIVE_FP4": 1,
+    "DENSE_FP4": 1,
+    "PREFETCH": 1
+  },
+  "presets": {
+    "original-order": { "EXPERT_GROUP": 16, "EXPERT_CHUNK": 256, "ROW_CHUNK": 1024, "FUSED_EXPERT_IO": 0, "GROUP_QUANT": 0 },
+    "fast": { "EXPERT_GROUP": 32, "EXPERT_CHUNK": 1024, "ROW_CHUNK": 4096, "FUSED_EXPERT_IO": 1, "GROUP_QUANT": 0 },
+    "grouped": { "EXPERT_GROUP": 32, "EXPERT_CHUNK": 1024, "ROW_CHUNK": 4096, "FUSED_EXPERT_IO": 1, "GROUP_QUANT": 1 }
+  }
+}

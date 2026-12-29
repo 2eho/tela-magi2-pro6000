@@ -220,13 +220,19 @@ def run(args):
         args.native_fp4 = args.dense_fp4 = args.prefetch = True
         if args.cache_gib == 0: args.cache_gib = 32
         if args.expert_group == 1: args.expert_group = 16
-        if args.expert_chunk == 1024: args.expert_chunk = 256
+        if args.expert_chunk == 1024 and not args.layer_cache and not args.group_quant: args.expert_chunk = 256
     if args.expert_group not in range(1,33) or args.expert_group > 1 and not args.native_fp4:
         raise ValueError("expert group must be 1..32; groups >1 require NVFP4")
     if not 0 <= args.cache_gib <= 96 or args.cache_gib and not args.native_fp4:
         raise ValueError("cache must be 0..96 GiB and requires native NVFP4")
     if not 0 < args.row_chunk <= 8192 or not 0 < args.expert_chunk <= 8192:
         raise ValueError("chunk sizes must be 1..8192")
+    if args.layer_cache and (not args.native_fp4 or args.expert_group<2 or not args.cache_gib or args.roofline):
+        raise ValueError("whole-layer cache requires grouped native FP4, fixed grouping and a positive cache budget")
+    if args.group_quant and (not args.fused_experts or args.expert_group<2 or args.expert_chunk%4):
+        raise ValueError("group quantization requires grouped fused experts and a multiple-of-four chunk")
+    if args.host_layers and (not args.layer_cache or args.host_layers<0 or not sys.platform.startswith("linux")):
+        raise ValueError("host placement requires Linux, --layer-cache and a positive number of layers")
     if not 4<=args.cache_reserve_gib<=96:
         raise ValueError("cache reserve must be 4..96 GiB")
     if min(args.video_window_rows,args.video_anchor_tiles,args.full_attention_every)<0:
@@ -262,6 +268,8 @@ def run(args):
     # Source/config/shard identities are recorded. The codec weights themselves
     # are not hashed; do not replace checkpoint files in a resumable job.
     identity = {k:v for k,v in vars(args).items() if k not in ("fn","resume","output","workdir")}
+    for key in ("layer_cache", "host_layers", "group_quant"):
+        if not identity[key]: identity.pop(key)
     identity["checkpoint"] = checkpoint
     identity["config_sha256"] = hashlib.sha256(Path(args.config).read_bytes()).hexdigest()
     identity["native_binary"] = fingerprint_file(args.native_bin)
@@ -307,6 +315,8 @@ def run(args):
     env["TELA_MAGI2_EXPERT_GROUP"] = str(args.expert_group)
     env["TELA_MAGI2_ROW_CHUNK"] = str(args.row_chunk)
     env["TELA_MAGI2_EXPERT_CHUNK"] = str(args.expert_chunk)
+    env["TELA_MAGI2_LAYER_CACHE"] = "1" if args.layer_cache else "0"
+    env["TELA_MAGI2_GROUP_QUANT"] = "1" if args.group_quant else "0"
     env["TELA_MAGI2_CACHE_GIB"] = str(args.cache_gib)
     env["TELA_MAGI2_CACHE_RESERVE_GIB"] = str(args.cache_reserve_gib)
     env["TELA_MAGI2_LITECA"] = "1" if args.liteca else "0"
@@ -347,9 +357,15 @@ def run(args):
     if not (work/"sampled.ok").exists():
         with tempfile.TemporaryDirectory(prefix="sample-",dir=work) as td:
             temp=Path(td)/"sampled.safetensors"
-            execute("sample",[args.native_bin, args.config, args.index, str(prepared), str(temp), "--sample",
-                        str(m["video_rows"]), str(m["audio_rows"]), str(m["locked_video_rows"]),
-                        str(m["valid_rows"]), str(args.device)],env)
+            # Keep stable on-disk identities for resume. Map memory files only
+            # inside the sampler child, after the encoder has released its RAM.
+            wrapper = []
+            if args.host_layers:
+                wrapper = [sys.executable, str(Path(script).with_name("host_cache.py")), args.index,
+                           "--config", args.config, "--target-layers", str(args.host_layers), "--"]
+            execute("sample",[*wrapper, args.native_bin, args.config, "{index}" if wrapper else args.index,
+                        str(prepared), str(temp), "--sample", str(m["video_rows"]), str(m["audio_rows"]),
+                        str(m["locked_video_rows"]), str(m["valid_rows"]), str(args.device)],env)
             os.replace(temp,sampled)
             (work/"sampled.ok").touch(exist_ok=False)
     elif not sampled.is_file():
@@ -403,6 +419,9 @@ def main():
     both.add_argument("--cache-reserve-gib", type=int, default=32)
     both.add_argument("--no-step-checkpoints", action="store_true", help="disable per-Euler-step resumable latent files")
     both.add_argument("--resume", action="store_true", help="resume a matching interrupted job")
+    both.add_argument("--layer-cache", action="store_true", help="preload whole routed NVFP4 expert layers, coldest first, within --cache-gib")
+    both.add_argument("--host-layers", type=int, default=0, help="Linux only. Target total MoE shards in RAM including those in /dev/shm, with an 8 GiB guard")
+    both.add_argument("--group-quant", action="store_true", help="quantize all active rows per expert group together, requires --fused-experts")
     both.add_argument("--cache-gib", type=int, default=0, help="opt into a stable packed expert VRAM cache (requires --native-fp4)")
     both.add_argument("--prefetch", action="store_true", help="opt into unvalidated pinned double-buffer expert prefetch")
     both.add_argument("--native-fp4", action="store_true", help="opt into unvalidated Blackwell FP4 routed expert GEMM")

@@ -12,6 +12,8 @@
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -51,37 +53,36 @@ float real(const char* raw,const char* name){
 }
 }
 int main(int argc,char** argv){
+  const int all_args=argc;
+  for(int i=5;i<argc;++i)if(std::string(argv[i])=="--next"){argc=i;break;}
   const bool sample=argc>=6 && std::string(argv[5])=="--sample";
   if((!sample&&(argc<5||argc>7))||(sample&&(argc<9||argc>11))){
     std::cerr<<"usage: tela-magi2-forward CONFIG CHECKPOINT_INDEX INPUT.safetensors OUTPUT.safetensors [VALID_ROWS] [DEVICE]\n"
-             <<"or: add --sample VIDEO_ROWS AUDIO_ROWS LOCKED_VIDEO_ROWS [VALID_ROWS] [DEVICE]\n";
+             <<"or: add --sample VIDEO_ROWS AUDIO_ROWS LOCKED_VIDEO_ROWS [VALID_ROWS] [DEVICE]\n"
+             <<"repeat with --next INPUT OUTPUT VALID_ROWS for the same model, device and AV layout\n";
     return 2;
   }
   try{
-    // This is one denoising forward over prepared tensors, not a renderer.
-    // Do not overwrite a previous result by default.
-    if(std::filesystem::exists(argv[4]))throw std::runtime_error("output already exists");
     const int valid_arg=sample?9:5,device_arg=sample?10:6;
+    struct Item { const char* src;const char* dst;const char* valid; };
+    std::vector<Item> jobs{{argv[3],argv[4],argc>valid_arg?argv[valid_arg]:nullptr}};
+    if((all_args-argc)%4)throw std::invalid_argument("expected --next INPUT OUTPUT VALID_ROWS");
+    for(int i=argc;i<all_args;i+=4){
+      if(std::string(argv[i])!="--next")throw std::invalid_argument("expected --next INPUT OUTPUT VALID_ROWS");
+      jobs.push_back({argv[i+1],argv[i+2],argv[i+3]});
+    }
+    std::set<std::filesystem::path> outputs;
+    for(const auto& job:jobs){
+      if(std::filesystem::exists(job.dst)||std::filesystem::is_symlink(job.dst)||
+         !outputs.insert(std::filesystem::weakly_canonical(std::filesystem::absolute(job.dst))).second)
+        throw std::runtime_error("duplicate output or output already exists");
+    }
+    if(const char* path=std::getenv("TELA_MAGI2_STEP_DIR");jobs.size()>1&&path&&*path)
+      throw std::invalid_argument("multi-input mode does not share a checkpoint directory");
     gpu::DeviceGuard device(argc>device_arg?integer(argv[device_arg],"device"):0);
     const auto arch=load_arch(argv[1]);
-    Safetensors weights(argv[2]), input(argv[3]);
-    const auto& mode=input.at("modality");
-    if(mode.dtype!=Dtype::u8||mode.shape.size()!=1||mode.shape[0]<=0||
-       mode.shape[0]>std::numeric_limits<int>::max()||std::uint64_t(mode.shape[0])!=mode.bytes)
-      throw std::runtime_error("modality must be a nonempty U8 vector");
-    const int rows=int(mode.shape[0]),valid=argc>valid_arg?integer(argv[valid_arg],"valid rows"):rows;
-    if(valid<1||valid>rows)throw std::runtime_error("invalid valid rows");
-    std::vector<std::uint8_t> mods(mode.bytes);
-    std::memcpy(mods.data(),mode.data,mode.bytes);
-    const auto layout=sort_modalities(mods);
-    const int textrows=int(layout.sizes[2]), av_width=std::max(arch.video_channels,arch.audio_channels), coord_width=arch.multimodal_rope?10:9;
+    Safetensors weights(argv[2]);
     gpu::Stream stream(true,true);const auto s=stream.get();
-    DevFloat latent(mul(rows,av_width)),text(mul(textrows,arch.text_channels)),
-      coords(mul(rows,coord_width)),time(sample?0:mul(rows,arch.time_channel_dim)),result(mul(rows,av_width));
-    latent.from(expect_tensor(input,"x",Dtype::f32,{rows,av_width}),s);
-    if(textrows)text.from(expect_tensor(input,"text",Dtype::f32,{textrows,arch.text_channels}),s);
-    coords.from(expect_tensor(input,"coords",Dtype::f32,{rows,coord_width}),s);
-    if(!sample)time.from(expect_tensor(input,"time_features",Dtype::f32,{rows,arch.time_channel_dim}),s);
     const char* fp4_env=std::getenv("TELA_MAGI2_NATIVE_FP4");
     ForwardOptions options;
     options.native_experts_fp4=fp4_env && std::string(fp4_env)=="1";
@@ -125,6 +126,10 @@ int main(int argc,char** argv){
     if(const char* env=std::getenv("TELA_MAGI2_ROOFLINE"))options.roofline_streaming=std::string(env)=="1";
     if(const char* env=std::getenv("TELA_MAGI2_PCIE_GBPS"))options.assumed_pcie_gbps=real(env,"assumed PCIe GB/s");
     if(const char* env=std::getenv("TELA_MAGI2_FP4_TFLOPS"))options.assumed_fp4_tflops=real(env,"assumed FP4 TFLOPS");
+    if(const char* env=std::getenv("TELA_MAGI2_LAYER_CACHE"))options.layer_cache=std::string(env)=="1";
+    if(const char* env=std::getenv("TELA_MAGI2_GROUP_QUANT"))options.group_quant=std::string(env)=="1";
+    if(options.group_quant&&(!options.fused_expert_io||options.expert_group_size<2||options.expert_chunk%4))
+      throw std::invalid_argument("group quantization requires grouped fused experts and a multiple-of-four chunk");
     const char* cache_env=std::getenv("TELA_MAGI2_CACHE_GIB");
     if(cache_env){
       const int gib=integer(cache_env,"cache GiB");
@@ -138,55 +143,82 @@ int main(int argc,char** argv){
       options.cache_reserve_bytes=std::uint64_t(gib)<<30;
     }
     if(options.native_experts_fp4)std::cerr<<"magi2 experimental native NVFP4 routed-expert compute enabled\n";
-    // A private per-job directory can carry precise completed Euler states.
-    // The caller must ensure that config, weights and prepared sequence are
-    // identical to the original job (bridge.py verifies job identity).
-    std::filesystem::path step_dir;
-    std::vector<float> step_host;
-    if(const char* path=std::getenv("TELA_MAGI2_STEP_DIR");path&&*path){
-      if(!sample)throw std::runtime_error("step directory only supported in sample mode");
-      step_dir=path;std::filesystem::create_directories(step_dir);
-      auto step_path=[&](int step){return step_dir/("step-"+std::to_string(step)+".safetensors");};
-      for(int i=arch.inference_steps;i>0;--i)if(std::filesystem::exists(step_path(i))){
-        Safetensors state(step_path(i));
-        const auto& step=expect_tensor(state,"completed_steps",Dtype::i32,{});
-        std::int32_t recorded{};std::memcpy(&recorded,step.data,sizeof(recorded));
-        if(recorded!=i)throw std::runtime_error("step checkpoint number mismatch");
-        latent.from(expect_tensor(state,"latents",Dtype::f32,{rows,av_width}),s);
-        CUDA_CHECK(cudaStreamSynchronize(s));
-        options.start_step=i;
-        std::cerr<<"magi2 resuming after step "<<i<<'\n';break;
+    std::unique_ptr<ResidentBatch> batch;
+    if(jobs.size()>1)batch=std::make_unique<ResidentBatch>(arch,weights,s,options);
+    for(const auto& job:jobs){
+      const auto before=std::chrono::steady_clock::now();
+      Safetensors input(job.src);
+      const auto& mode=input.at("modality");
+      if(mode.dtype!=Dtype::u8||mode.shape.size()!=1||mode.shape[0]<=0||
+         mode.shape[0]>std::numeric_limits<int>::max()||std::uint64_t(mode.shape[0])!=mode.bytes)
+        throw std::runtime_error("modality must be a nonempty U8 vector");
+      const int rows=int(mode.shape[0]),valid=job.valid?integer(job.valid,"valid rows"):rows;
+      if(valid<1||valid>rows)throw std::runtime_error("invalid valid rows");
+      std::vector<std::uint8_t> mods(mode.bytes);
+      std::memcpy(mods.data(),mode.data,mode.bytes);
+      const auto layout=sort_modalities(mods);
+      const int textrows=int(layout.sizes[2]), av_width=std::max(arch.video_channels,arch.audio_channels), coord_width=arch.multimodal_rope?10:9;
+      DevFloat latent(mul(rows,av_width)),text(mul(textrows,arch.text_channels)),
+        coords(mul(rows,coord_width)),time(sample?0:mul(rows,arch.time_channel_dim)),result(mul(rows,av_width));
+      latent.from(expect_tensor(input,"x",Dtype::f32,{rows,av_width}),s);
+      if(textrows)text.from(expect_tensor(input,"text",Dtype::f32,{textrows,arch.text_channels}),s);
+      coords.from(expect_tensor(input,"coords",Dtype::f32,{rows,coord_width}),s);
+      if(!sample)time.from(expect_tensor(input,"time_features",Dtype::f32,{rows,arch.time_channel_dim}),s);
+      // A private per-job directory can carry precise completed Euler states.
+      // The caller must ensure that config, weights and prepared sequence are
+      // identical to the original job (bridge.py verifies job identity).
+      std::filesystem::path step_dir;
+      std::vector<float> step_host;
+      if(const char* path=std::getenv("TELA_MAGI2_STEP_DIR");path&&*path){
+        if(!sample)throw std::runtime_error("step directory only supported in sample mode");
+        step_dir=path;std::filesystem::create_directories(step_dir);
+        auto step_path=[&](int step){return step_dir/("step-"+std::to_string(step)+".safetensors");};
+        for(int i=arch.inference_steps;i>0;--i)if(std::filesystem::exists(step_path(i))){
+          Safetensors state(step_path(i));
+          const auto& step=expect_tensor(state,"completed_steps",Dtype::i32,{});
+          std::int32_t recorded{};std::memcpy(&recorded,step.data,sizeof(recorded));
+          if(recorded!=i)throw std::runtime_error("step checkpoint number mismatch");
+          latent.from(expect_tensor(state,"latents",Dtype::f32,{rows,av_width}),s);
+          CUDA_CHECK(cudaStreamSynchronize(s));
+          options.start_step=i;
+          std::cerr<<"magi2 resuming after step "<<i<<'\n';break;
+        }
+        step_host.resize(result.count);
+        options.on_step=[&,step_dir](int completed,const float* ptr,std::size_t n,cudaStream_t st){
+          if(n!=step_host.size())throw std::runtime_error("step checkpoint shape mismatch");
+          CUDA_CHECK(cudaMemcpyAsync(step_host.data(),ptr,n*sizeof(float),cudaMemcpyDeviceToHost,st));
+          CUDA_CHECK(cudaStreamSynchronize(st));
+          const std::int32_t step=completed;
+          std::vector<std::pair<std::string,TensorView>> values{
+            {"latents",{Dtype::f32,{rows,av_width},reinterpret_cast<const std::byte*>(step_host.data()),n*sizeof(float),0}},
+            {"completed_steps",{Dtype::i32,{},reinterpret_cast<const std::byte*>(&step),sizeof(step),0}}};
+          const auto final=step_dir/("step-"+std::to_string(completed)+".safetensors");
+          if(std::filesystem::exists(final))throw std::runtime_error("refusing to overwrite completed checkpoint");
+          const auto tmp=step_dir/("partial-"+std::to_string(completed)+"-"+
+                   std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".safetensors");
+          write_safetensors(tmp,values);
+          std::filesystem::rename(tmp,final);
+        };
       }
-      step_host.resize(result.count);
-      options.on_step=[&,step_dir](int completed,const float* ptr,std::size_t n,cudaStream_t st){
-        if(n!=step_host.size())throw std::runtime_error("step checkpoint shape mismatch");
-        CUDA_CHECK(cudaMemcpyAsync(step_host.data(),ptr,n*sizeof(float),cudaMemcpyDeviceToHost,st));
-        CUDA_CHECK(cudaStreamSynchronize(st));
-        const std::int32_t step=completed;
-        std::vector<std::pair<std::string,TensorView>> values{
-          {"latents",{Dtype::f32,{rows,av_width},reinterpret_cast<const std::byte*>(step_host.data()),n*sizeof(float),0}},
-          {"completed_steps",{Dtype::i32,{},reinterpret_cast<const std::byte*>(&step),sizeof(step),0}}};
-        const auto final=step_dir/("step-"+std::to_string(completed)+".safetensors");
-        if(std::filesystem::exists(final))throw std::runtime_error("refusing to overwrite completed checkpoint");
-        const auto tmp=step_dir/("partial-"+std::to_string(completed)+"-"+
-                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".safetensors");
-        write_safetensors(tmp,values);
-        std::filesystem::rename(tmp,final);
-      };
+      const ForwardInput req{rows,valid,latent.p,text.p,coords.p,time.p,mods};
+      if(sample){
+        const SampleCounts counts{integer(argv[6],"video rows"),integer(argv[7],"audio rows"),integer(argv[8],"locked video rows")};
+        if(batch)batch->sample(req,counts,result.p);
+        else sample_streamed(arch,weights,req,counts,result.p,s,options);
+      }else if(batch)batch->forward(req,result.p);
+      else forward_streamed(arch,weights,req,result.p,s,options);
+      std::vector<float> host(result.count);
+      CUDA_CHECK(cudaMemcpyAsync(host.data(),result.p,result.count*sizeof(float),cudaMemcpyDeviceToHost,s));
+      CUDA_CHECK(cudaStreamSynchronize(s));
+      TensorView view{Dtype::f32,{rows,av_width},reinterpret_cast<const std::byte*>(host.data()),host.size()*sizeof(float),0};
+      std::vector<std::pair<std::string,TensorView>> tensors{{sample?"latents":"velocity",std::move(view)}};
+      std::vector<std::pair<std::string,std::string>> meta{{"family","magi2"},{"stage",sample?"prepared_sequence_sampler":"single_transformer_forward"},{"compute",options.native_experts_fp4?"nvfp4_experts_experimental":"bf16_experimental"},{"liteca_requested",options.liteca?"mhc_online_experimental":"off"},{"expert_group_size",std::to_string(options.expert_group_size)},{"roofline_requested",options.roofline_streaming?"group_planner":"off"},{"spectral_scale",std::to_string(options.spectral_scale)},{"fp4_attention_requested",options.fp4_attention?"native_nvfp4_gqa":"off"},{"adaptive_attention_requested",options.adaptive_attention?"sol_style_experimental":"off"},{"video_window_rows",std::to_string(options.video_window_rows)},{"dense_compute",options.native_dense_fp4?"nvfp4_when_packed":"bf16"},{"prefetch",options.prefetch_experts?"expert_double_buffer":"off"},{"cache_policy",options.layer_cache?"whole_layers":"frequency"},{"packed_cache_bytes",std::to_string(options.expert_cache_bytes)}};
+      if(options.group_quant)meta.emplace_back("group_quant","packed_rows");
+      write_safetensors(job.dst,tensors,meta);
+      std::cout<<(sample?"wrote sampled MAGI-2 latents: ":"wrote one MAGI-2 denoiser forward: ")<<job.dst<<'\n';
+      if(batch)std::cerr<<"magi2 batch item seconds "
+                         <<std::chrono::duration<double>(std::chrono::steady_clock::now()-before).count()<<'\n';
     }
-    const ForwardInput req{rows,valid,latent.p,text.p,coords.p,time.p,mods};
-    if(sample){
-      const SampleCounts counts{integer(argv[6],"video rows"),integer(argv[7],"audio rows"),integer(argv[8],"locked video rows")};
-      sample_streamed(arch,weights,req,counts,result.p,s,options);
-    }else forward_streamed(arch,weights,req,result.p,s,options);
-    std::vector<float> host(result.count);
-    CUDA_CHECK(cudaMemcpyAsync(host.data(),result.p,result.count*sizeof(float),cudaMemcpyDeviceToHost,s));
-    CUDA_CHECK(cudaStreamSynchronize(s));
-    TensorView view{Dtype::f32,{rows,av_width},reinterpret_cast<const std::byte*>(host.data()),host.size()*sizeof(float),0};
-    std::vector<std::pair<std::string,TensorView>> tensors{{sample?"latents":"velocity",std::move(view)}};
-    std::vector<std::pair<std::string,std::string>> meta{{"family","magi2"},{"stage",sample?"prepared_sequence_sampler":"single_transformer_forward"},{"compute",options.native_experts_fp4?"nvfp4_experts_experimental":"bf16_experimental"},{"liteca_requested",options.liteca?"mhc_online_experimental":"off"},{"expert_group_size",std::to_string(options.expert_group_size)},{"roofline_requested",options.roofline_streaming?"group_planner":"off"},{"spectral_scale",std::to_string(options.spectral_scale)},{"fp4_attention_requested",options.fp4_attention?"native_nvfp4_gqa":"off"},{"adaptive_attention_requested",options.adaptive_attention?"sol_style_experimental":"off"},{"video_window_rows",std::to_string(options.video_window_rows)},{"dense_compute",options.native_dense_fp4?"nvfp4_when_packed":"bf16"},{"prefetch",options.prefetch_experts?"expert_double_buffer":"off"},{"packed_cache_bytes",std::to_string(options.expert_cache_bytes)}};
-    write_safetensors(argv[4],tensors,meta);
-    std::cout<<(sample?"wrote sampled MAGI-2 latents: ":"wrote one MAGI-2 denoiser forward: ")<<argv[4]<<'\n';
     return 0;
   }catch(const std::exception& e){std::cerr<<"magi2 forward: "<<e.what()<<'\n';return 1;}
 }

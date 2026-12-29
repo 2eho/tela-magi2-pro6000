@@ -4,7 +4,9 @@
 
 An independent C++20 and CUDA research backend targeting **one NVIDIA RTX PRO 6000 Blackwell with 96 GB of VRAM**. The key question is how to run a transformer whose packed NVFP4 checkpoint alone occupies about 272 GB. The implementation streams groups of experts to the GPU and keeps selected weights resident across denoising steps.
 
-**Status** — The CPU tests pass. The CUDA build, single-GPU generation, peak VRAM, speed and output quality remain unverified. This repository contains source and patches. Obtain the MAGI-2 weights and codecs separately.
+**Measured on one RTX PRO 6000.** The CUDA sampler completed all 40 layers and 16 steps of MAGI-2 Base 482B. At 848 × 480 and 65 frames, full attention took **561.23 s** from process start versus **962.94 s** for the [community sampler](https://github.com/mesmerlord/ComfyUI-MAGI2Wrapper/tree/d175746d8b1dec6df2771ec699d4556c76f9d61e) on the same GPU. Add 262.62 s of shared host preparation to either first run. Repeating the input in the same native process took **243.48 s**. Peak GPU memory was **93.05 GiB**.
+
+Use [the measured configuration](G4-482B.md) with `--preset grouped --placement suffix`. The comparison used one input, full attention and no step skipping. It covers sampling only. The two backends use different expert arithmetic. Output quality, encoding and decoding need separate evaluation. Model weights and codecs are external. [Step timings](benchmarks/g4-native.csv) · [Method and limits](G4-482B.md#同卡实测)
 
 > [!IMPORTANT]
 > **Source available under the original licenses.** The [Tela BUSL-1.1](LICENSE) limits production use. For covered MAGI materials and outputs, the [MAGI Model Community License v1.0](MAGI2_LICENSE.txt) requires prior written authorization for commercial use and restricts training or improving other AI models. Sections III, IV, V.2, VI and Annex 1 apply, including redistribution and acceptable-use rules. See [NOTICE](NOTICE). This independent project has no official affiliation with Sfumato AI or Sand AI.
@@ -45,6 +47,6 @@ Full attention is the default. Test one approximation at a time. Choose at most 
 
 ## Reproduce the snapshot
 
-The [bundled tree](tela/) already includes all [28 changed or added files](CHANGE_SUMMARY.txt) relative to [Tela 29c3e3c](https://github.com/sfumato-ai/tela/tree/29c3e3c409b9ad035fcbc46abf983beafbc3ade6). File names in the list are relative to `tela/`. Applying the [unified patch](tela-magi2-unified.patch) to that clean upstream revision reproduces all 1,280 bundled files, including executable permissions. Use the [patch instructions](DEPLOYMENT.md#rebuild-from-upstream) only for a fresh upstream checkout. The [incremental patch](advanced-only.patch) targets the earlier LiteCa snapshot.
+The [bundled tree](tela/) already includes all [34 changed or added files](CHANGE_SUMMARY.txt) relative to [Tela 29c3e3c](https://github.com/sfumato-ai/tela/tree/29c3e3c409b9ad035fcbc46abf983beafbc3ade6). File names in the list are relative to `tela/`. Applying the [unified patch](tela-magi2-unified.patch) to that clean upstream revision reproduces all 1,286 bundled files, including executable permissions. Use the [patch instructions](DEPLOYMENT.md#rebuild-from-upstream) only for a fresh upstream checkout. The [incremental patch](advanced-only.patch) reconstructs the older advanced snapshot from the original LiteCa snapshot. Use the unified patch for current code.
 
 The bundled tree preserves upstream documentation and historical development notes. Use this README and the top-level guides for the current validation status. Original notices are available for [Tela dependencies](tela/THIRD_PARTY_NOTICES.txt) and [MAGI dependencies](MAGI2_NOTICE.txt).

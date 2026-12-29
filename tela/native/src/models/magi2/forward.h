@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <span>
 namespace tela {
 class Safetensors;
@@ -61,6 +62,8 @@ struct ForwardOptions {
   float liteca_video_error=0.15f; // max observed relative velocity RMS error
   float liteca_audio_error=0.10f;
   std::uint64_t liteca_cache_bytes=std::uint64_t(24)<<30;
+  bool layer_cache = false;  // Stage whole expert banks within expert_cache_bytes before sampling.
+  bool group_quant = false;  // Quantize independent rows from a whole expert group in one launch.
   bool native_dense_fp4=false; // aligned packed dense matrices, Blackwell only
   bool native_experts_fp4=false; // explicit experimental opt-in, Blackwell only
   bool fused_expert_io=false; // one group gather/SwiGLU/scatter + deterministic pair combine
@@ -83,4 +86,15 @@ void forward_streamed(const ArchConfig&, const tela::Safetensors&, const Forward
 struct SampleCounts { int video_rows{}, audio_rows{}, locked_video_rows{}; };
 void sample_streamed(const ArchConfig&, const tela::Safetensors&, const ForwardInput& initial,
                      SampleCounts, float* output, cudaStream_t, const ForwardOptions& = {});
+// Serial jobs. Release the batch before its model, config and CUDA stream.
+class ResidentBatch {
+ public:
+  ResidentBatch(const ArchConfig&,const tela::Safetensors&,cudaStream_t,const ForwardOptions&);
+  ~ResidentBatch();
+  void forward(const ForwardInput&,float* output);
+  void sample(const ForwardInput&,SampleCounts,float* output);
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 } // namespace tela::models::magi2

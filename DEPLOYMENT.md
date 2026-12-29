@@ -3,8 +3,9 @@
 [Overview](README.md) · [中文说明](开始这里.md) · [License and attribution](NOTICE)
 
 **Validation status** — The host tests pass on Linux x86-64 with GCC 11.4.
-The CUDA targets, audio and video generation, GPU memory use and throughput
-are unverified. Keep this build separate from production Tela binaries.
+The native CUDA sampler ran on a single RTX PRO 6000. See the
+[measured 482B configuration](G4-482B.md) and [step timings](benchmarks/g4-native.csv).
+Keep this experimental build separate from production Tela binaries.
 
 ## Overview
 
@@ -36,8 +37,8 @@ native Qwen3.5, EAR, Turbo, or native ComfyUI/server routes.
 The grouped FP4 kernel reuses Tela's existing non-TMA SM120 FP4 MMA body;
 a compact prefix schedule maps CTAs to independent expert GEMMs instead
 of starting one underoccupied GEMM per expert. Input quantization, SwiGLU7
-and scatter remain separate kernels. Grouped is **not** a single fused MoE
-kernel, and its arithmetic/quality/performance remain unverified.
+and scatter remain separate kernels. The measured grouped preset packs routed
+rows in groups of 32 experts and retains each expert’s scale.
 
 ## Build from this repository
 
@@ -77,7 +78,7 @@ git -C "$work/tela" apply "$PWD/tela-magi2-unified.patch"
 diff -qr --exclude=.git "$work/tela" tela
 ```
 
-The [incremental patch](advanced-only.patch) is only for the preceding LiteCa version.
+The [incremental patch](advanced-only.patch) reproduces a historical snapshot only.
 The [community wrapper](https://github.com/mesmerlord/ComfyUI-MAGI2Wrapper/tree/d24a32aa1eb78e134819a9fda1929795a2cef6a9) is an external reference.
 
 ## Example run for the PRO 6000 profile
@@ -190,8 +191,9 @@ bash native/tools/magi2/test_host.sh
 
 An [earlier M0 log](M0_ONLY_HOST_VALIDATION.txt) separately reports checks
 against metadata and one 128 × 512 expert tile. These checks do not exercise
-the CUDA kernels. No GPU generation time, quality comparison, memory bound
-or single-card result has been established for this implementation.
+the CUDA kernels. The separate single-GPU comparison covers sampling with
+prepared inputs. Its timings exclude text encoding, decoding and video muxing.
+The decoded quality of the measured runs has yet to be assessed.
 
 See the [Tela license](LICENSE), [MAGI agreement](MAGI2_LICENSE.txt) and
 [notices](NOTICE) for restrictions. This project is an independent research
