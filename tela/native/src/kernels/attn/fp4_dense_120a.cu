@@ -666,12 +666,13 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
       continue;
     }
 
-    const auto* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(h) * p.tiles * (tile * head_dim);
-    const auto* vg = static_cast<const char*>(p.ops.v) + std::size_t(h) * p.tiles * T::v_bytes;
-    const auto* ksg = reinterpret_cast<const char*>(p.ops.k_scale) + std::size_t(h) * p.tiles * T::ks_bytes;
-    const auto* vsg = T::has_v_sf ? (reinterpret_cast<const char*>(p.ops.v_sf) + std::size_t(h) * p.tiles * T::vs_bytes)
+    const int kv_h=p.src.kv_heads>0?h/(p.heads/p.src.kv_heads):h;
+    const auto* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(kv_h) * p.tiles * (tile * head_dim);
+    const auto* vg = static_cast<const char*>(p.ops.v) + std::size_t(kv_h) * p.tiles * T::v_bytes;
+    const auto* ksg = reinterpret_cast<const char*>(p.ops.k_scale) + std::size_t(kv_h) * p.tiles * T::ks_bytes;
+    const auto* vsg = T::has_v_sf ? (reinterpret_cast<const char*>(p.ops.v_sf) + std::size_t(kv_h) * p.tiles * T::vs_bytes)
                                   : nullptr;
-    const float* ks2_h = p.ops.k_tile_s2 + std::size_t(h) * p.tiles;
+    const float* ks2_h = p.ops.k_tile_s2 + std::size_t(kv_h) * p.tiles;
 
     auto issue = [&](int slot, int tile_idx) {
       constexpr int kc = T::k_bytes / 16, vc = T::v_bytes / 16;
@@ -752,9 +753,43 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
       const int h_ep = meta[1], row0_ep = meta[2] + warp * 16;
       const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
       if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
-      store_dense_output<true, true>(
-          o, l, row0_ep, gid, t4, h_ep, p.rows, p.src.queries, p.out_heads, p.order, p.out,
-          [&](int d) { return *reinterpret_cast<const float2*>(p.ops.v_scale + h_ep * head_dim + d); }, p.ops.v_mean);
+      if(!p.src.kv_heads&&!p.src.centered_sink_logits){
+        store_dense_output<true, true>(
+            o, l, row0_ep, gid, t4, h_ep, p.rows, p.src.queries, p.out_heads, p.order, p.out,
+            [&](int d) { return *reinterpret_cast<const float2*>(p.ops.v_scale + h_ep * head_dim + d); }, p.ops.v_mean);
+      }else{
+        // l includes the FP4 probability packing offset 2^shift.
+        // Reconstruct natural LSE, compare the *centered* learned zero-value
+        // sink to it, then scale the BF16-rounded value output.
+#pragma unroll
+        for(int rr=0;rr<2;++rr){
+          l[rr]+=__shfl_xor_sync(0xffffffffu,l[rr],1);
+          l[rr]+=__shfl_xor_sync(0xffffffffu,l[rr],2);
+        }
+#pragma unroll
+        for(int rr=0;rr<2;++rr){
+          const int row=row0_ep+gid+8*rr;
+          if(row>=p.rows||row>=p.src.queries)continue;
+          const float inv=1.f/fmaxf(l[rr],1e-30f);
+          float mass=1.f;
+          if(p.src.centered_sink_logits){
+            const float sink=p.src.centered_sink_logits[std::size_t(row)*p.heads+h_ep];
+            const float lse=(m[rr]-Fp4Traits<Fp4PvMode::fp4>::shift)*0.6931471805599453f+logf(fmaxf(l[rr],1e-30f));
+            const float z=lse-sink,t=expf(-fabsf(z));
+            mass=z>=0?1.f/(1.f+t):t/(1.f+t);
+          }
+          __nv_bfloat16* dst=p.out+(std::size_t(row)*p.out_heads+h_ep)*head_dim+2*t4;
+#pragma unroll
+          for(int nt=0;nt<16;++nt){
+            const int dim=nt*8+2*t4;
+            const float2 vs=*reinterpret_cast<const float2*>(p.ops.v_scale+kv_h*head_dim+dim);
+            const float2 vm=*reinterpret_cast<const float2*>(p.ops.v_mean+kv_h*head_dim+dim);
+            const auto v=__floats2bfloat162_rn(o[nt][2*rr]*inv*vs.x+vm.x,o[nt][2*rr+1]*inv*vs.y+vm.y);
+            const auto f=__bfloat1622float2(v);
+            *reinterpret_cast<__nv_bfloat162*>(dst+nt*8)=__floats2bfloat162_rn(f.x*mass,f.y*mass);
+          }
+        }
+      }
       if (next_tile < p.total_tiles) __syncthreads();
     } else {
       std::uint32_t o16[16][2];
@@ -989,6 +1024,10 @@ void run_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, 
                         Shape shape, Fp4PvMode pv_mode, __nv_bfloat16* out, cudaStream_t stream, int out_heads,
                         int kv_rows) {
   if (!ptx::device_has_fp4()) throw std::runtime_error("mma_fp4 requires Blackwell (sm_120 / sm_121)");
+  if(src.kv_heads>0&&(heads%src.kv_heads||order||src.input!=Input::normed||pv_mode!=Fp4PvMode::fp4))
+    throw std::runtime_error("native FP4 GQA requires normed separate tensors, no order, FP4 PV");
+  if(src.centered_sink_logits&&(order||pv_mode!=Fp4PvMode::fp4||src.input!=Input::normed))
+    throw std::runtime_error("native FP4 attention sink requires normed FP4 PV without order");
   const int eff_out_heads = out_heads > 0 ? out_heads : heads;
   const int eff_kv = kv_rows > 0 ? kv_rows : rows;
   const Fp4Params params{src, order, ops, rows, eff_kv, div_up(eff_kv, tile), heads, eff_out_heads, out, k_pv_tau,

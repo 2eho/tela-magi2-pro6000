@@ -42,6 +42,8 @@ struct NormArgs {
 
 inline bool is_aligned_16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0; }
 
+void launch_grouped_gemm_120a(const GroupedJob* jobs,const std::int32_t* offsets,
+                                int count,int total_tiles,cudaStream_t stream);
 void launch_gemm_120a(EpilogueKind epilogue, const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
                       cudaStream_t stream, Path path = Path::base, const SwiGLUBranch* branches = nullptr,
                       int branch_count = 0);

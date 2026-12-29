@@ -356,8 +356,8 @@ constexpr int smem_bytes_for =
 template <int D, int warps>
 constexpr int min_ctas_for = (D == 64) ? 2 : ((D == 72 && warps == 8) ? 1 : (warps == 4 ? 2 : 1));
 
-template <int D, int warps, bool is_causal, class T>
-__global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_kernel(Args a, int max_tiles) {
+template <int D, int warps, bool is_causal, class T, bool Adaptive=false>
+__global__ void __launch_bounds__(warps * 32, (Adaptive?1:min_ctas_for<D, warps>)) attend_kernel(Args a, int max_tiles) {
   using Tr = Traits<T>;
   using Vec2 = typename Tr::Vec2;
   constexpr int D_pad = k_pad<D>;
@@ -451,7 +451,72 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   const int prefix_rows = (p_ptr != nullptr && a.prefix_rows > 0) ? a.prefix_rows : 0;
   const int n_prefix_tiles = (prefix_rows + k_tile - 1) / k_tile;
   const int max_seg_k = is_causal ? min(kv_len, q_local0 + Br) : kv_len;
-  const int total_tiles = n_prefix_tiles + (max_seg_k + k_tile - 1) / k_tile;
+  const int sparse_begin = a.tile_offsets ? a.tile_offsets[tile_idx] : 0;
+  const int key_tiles = (kv_len+k_tile-1)/k_tile;
+  int total_tiles = a.tile_offsets ? a.tile_offsets[tile_idx + 1] - sparse_begin
+                                  : n_prefix_tiles + (max_seg_k + k_tile - 1) / k_tile;
+  int exact_count=key_tiles;
+  bool routed=false;
+  int* exact_list=nullptr;
+  float* selected=nullptr;
+  if constexpr(Adaptive){
+    // This specialization is square, full D=128. On-chip proxy map per
+    // CTA, not a global O(H*Ntiles^2) allocation. Scores use centroid dot
+    // products; all queries and keys outside generated video stay exact.
+    exact_list=reinterpret_cast<int*>(smem+smem_bytes_for<D,warps>);
+    selected=reinterpret_cast<float*>(exact_list+key_tiles);
+    const int q_end=min(q_local0+Br,kv_len);
+    if(q_local0>=a.adaptive_begin&&q_end<=a.adaptive_end){
+      __shared__ float qmean[128],sum_w[4],sq_w[4];
+      __shared__ int count_w[4],exact_shared,omit_shared;
+      const T* qs=reinterpret_cast<const T*>(a.q)+std::size_t(h)*a.head_stride;
+      float sum=0.f;
+      for(int r=q_local0;r<q_end;++r)sum+=Tr::to_f(qs[std::size_t(r)*a.row_stride+tid]);
+      qmean[tid]=sum/float(q_end-q_local0);
+      __syncthreads();
+      const T* km=reinterpret_cast<const T*>(a.pooled_k)+std::size_t(kv_h)*D;
+      float sm=0.f,sq=0.f;int count=0;
+      for(int j=warp;j<key_tiles;j+=warps){
+        float dot=0.f;
+        for(int d=lane;d<D;d+=32)dot=fmaf(qmean[d],Tr::to_f(km[std::size_t(j)*a.kv_heads*D+d]),dot);
+        for(int off=16;off;off>>=1)dot+=__shfl_down_sync(0xffffffff,dot,off);
+        if(lane==0){
+          dot/=sqrtf(float(D));selected[j]=dot;
+          if(j*k_tile>=a.adaptive_begin&&min((j+1)*k_tile,kv_len)<=a.adaptive_end){
+            sm+=dot;sq=fmaf(dot,dot,sq);++count;
+          }
+        }
+      }
+      if(lane==0){sum_w[warp]=sm;sq_w[warp]=sq;count_w[warp]=count;}
+      __syncthreads();
+      if(tid==0){
+        float avg=0.f,sqsum=0.f;int n=0;
+        for(int w=0;w<warps;++w){avg+=sum_w[w];sqsum+=sq_w[w];n+=count_w[w];}
+        avg=n?avg/n:0.f;
+        const float sd=n?sqrtf(fmaxf(0.f,sqsum/n-avg*avg)):0.f;
+        const float threshold=avg+a.adaptive_tau*sd;
+        int kept=0;
+        for(int j=0;j<key_tiles;++j){
+          const int distance=j>tile_idx?j-tile_idx:tile_idx-j;
+          const bool protect=j*k_tile<a.adaptive_begin||min((j+1)*k_tile,kv_len)>a.adaptive_end;
+          // Near-diagonal tiles and protected keys always retain token-level attention.
+          const bool exact=protect||distance<=a.adaptive_local_tiles||!isfinite(threshold)||
+                            !isfinite(selected[j])||selected[j]>=threshold;
+          selected[j]=exact?1.f:0.f;
+          if(exact)exact_list[kept++]=j;
+        }
+        exact_shared=kept;omit_shared=key_tiles-kept;
+      }
+      __syncthreads();
+      exact_count=exact_shared;
+      routed=omit_shared>0;
+      if(routed)total_tiles=exact_count+(key_tiles+k_tile-1)/k_tile;
+    }
+  }
+  auto physical_tile = [&](int logical) {
+    if constexpr(Adaptive)if(routed&&logical<exact_count)return exact_list[logical];
+    return a.tile_indices ? a.tile_indices[sparse_begin + logical] : logical;
+  };
 
   const int p_stride = (a.prefix_stride > 0) ? a.prefix_stride : prefix_rows;
   const T* pk_base = (prefix_rows > 0) ? (p_ptr + std::size_t(kv_h) * p_stride * D) : k_ptr;
@@ -477,7 +542,13 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     }
   };
 
-  auto issue_half = [&](int t, bool is_v, uint32_t slot_base) {
+  auto issue_half = [&](int logical, bool is_v, uint32_t slot_base) {
+    if constexpr(Adaptive)if(routed&&logical>=exact_count){
+      const T* pool=reinterpret_cast<const T*>(is_v?a.pooled_v:a.pooled_k)+std::size_t(kv_h)*D;
+      issue_tile(pool,(logical-exact_count)*k_tile,key_tiles,std::size_t(a.kv_heads)*D,slot_base);
+      return;
+    }
+    const int t = physical_tile(logical);
     if (t < n_prefix_tiles) {
       issue_tile(is_v ? pv_base : pk_base, t * k_tile, prefix_rows, std::size_t(D), slot_base);
       return;
@@ -519,7 +590,23 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     }
   };
 
-  auto apply_mask = [&](int t, float (&s)[8][4]) {
+  auto apply_mask = [&](int logical, float (&s)[8][4]) {
+    if constexpr(Adaptive)if(routed&&logical>=exact_count){
+      // Each omitted block contributes a synthetic key/value centroid with
+      // multiplicity equal to its original token count. Keep the exact
+      // tile's contribution once, and correct the remaining softmax mass.
+      const int pool0=(logical-exact_count)*k_tile;
+#pragma unroll
+      for(int nt=0;nt<8;++nt){
+        const int c0=pool0+nt*8+2*t4,c1=c0+1;
+        if(c0>=key_tiles||selected[c0]!=0.f)s[nt][0]=s[nt][2]=-INFINITY;
+        else {const float b=logf(float(min(k_tile,kv_len-c0*k_tile)))*bias_to_logit;s[nt][0]+=b;s[nt][2]+=b;}
+        if(c1>=key_tiles||selected[c1]!=0.f)s[nt][1]=s[nt][3]=-INFINITY;
+        else {const float b=logf(float(min(k_tile,kv_len-c1*k_tile)))*bias_to_logit;s[nt][1]+=b;s[nt][3]+=b;}
+      }
+      return;
+    }
+    const int t = physical_tile(logical);
     if (t < n_prefix_tiles) {
       mask_tail(t * k_tile, prefix_rows, s);
       if (a.key_bias != nullptr) add_bias(t * k_tile, prefix_rows, s);
@@ -629,24 +716,48 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     if (ql >= seg_len) continue;
     const int qg = seg_begin + ql;
     const float inv = l[rr] > 0.f ? (1.f / l[rr]) : 0.f;
+    float sink_mass=1.f;
+    // The null case is the unchanged path for existing Tela models.
+    // m is in base 2; l is the sum of exp2(logit*log2(e) - m).
+    // Add the zero-valued sink to the softmax denominator only.
+    if (a.head_sinks && l[rr] > 0.f) {
+      const float z = m[rr] * 0.6931471805599453f + logf(l[rr]) - a.head_sinks[h];
+      const float exp_z = expf(-fabsf(z));
+      const float mass = z >= 0.f ? 1.f / (1.f + exp_z) : exp_z / (1.f + exp_z);
+      sink_mass=mass;
+    }
     T* dst = o_ptr + std::size_t(qg) * (a.q_heads * D) + std::size_t(h) * D + 2 * t4;
 #pragma unroll
     for (int nt = 0; nt < out_ntiles; ++nt) {
-      *reinterpret_cast<Vec2*>(dst + nt * 8) = Tr::from_f2(o[nt][2 * rr] * inv, o[nt][2 * rr + 1] * inv);
+      Vec2 value=Tr::from_f2(o[nt][2 * rr] * inv, o[nt][2 * rr + 1] * inv);
+      // MAGI-2 upstream rounds FlashAttention output to BF16 before
+      // multiplying its sink mass. Preserve that rounding boundary.
+      if(a.head_sinks){
+        const auto v=Tr::to_f2(value);
+        value=Tr::from_f2(v.x*sink_mass,v.y*sink_mass);
+      }
+      *reinterpret_cast<Vec2*>(dst + nt * 8)=value;
     }
   }
 }
 
-template <int D, int warps, bool is_causal, class T>
+template <int D, int warps, bool is_causal, class T, bool Adaptive=false>
 void launch_attend(const Args& a, cudaStream_t stream) {
-  constexpr int bytes = smem_bytes_for<D, warps>;
-  if constexpr (bytes >= 32 * 1024) configure_smem<attend_kernel<D, warps, is_causal, T>, true>(bytes);
+  const int bytes = smem_bytes_for<D, warps>+(Adaptive?8*((a.kv_rows+k_tile-1)/k_tile):0);
+  if constexpr(Adaptive){
+    // Leave headroom for static shared statistics; overly-long sequences
+    // fall back to the unchanged dense specialization.
+    if(bytes+2048>kernels::device_smem_per_block_optin()){
+      launch_attend<D,warps,is_causal,T,false>(a,stream);return;
+    }
+  }
+  if (bytes >= 32 * 1024) configure_smem<attend_kernel<D, warps, is_causal, T,Adaptive>, true>(bytes);
   constexpr int Br = warps * 16;
   const int segs = (a.segments != nullptr && a.segment_count > 0) ? a.segment_count : 1;
   const int max_tiles = (a.rows + segs * (Br - 1)) / Br;
   if (max_tiles <= 0) return;
   const dim3 grid(max_tiles, a.q_heads);
-  attend_kernel<D, warps, is_causal, T><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
+  attend_kernel<D, warps, is_causal, T,Adaptive><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -665,6 +776,7 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
   // D<=72 uses 8 warps (Br=128) when 2 CTAs fit in SMEM; D=128 uses 4 warps (Br=64) so 2 CTAs fit in 100 KB SMEM at 0 spills.
   if constexpr (D == 128) {
     if (a.mask == Mask::causal) launch_attend<128, 4, true, T>(a, stream);
+    else if(a.pooled_k)launch_attend<128,4,false,T,true>(a,stream);
     else launch_attend<128, 4, false, T>(a, stream);
     return;
   } else {
@@ -718,6 +830,19 @@ void attend(const Args& args, cudaStream_t stream) {
   if (normalized.kv_rows <= 0) normalized.kv_rows = normalized.rows;
   if (normalized.kv_row_stride <= 0) normalized.kv_row_stride = normalized.row_stride;
   if (normalized.kv_head_stride <= 0) normalized.kv_head_stride = normalized.head_stride;
+  TELA_CHECK(bool(normalized.tile_offsets) == bool(normalized.tile_indices),
+             "flash::attend: sparse offsets and indices must both be supplied");
+  TELA_CHECK(!normalized.tile_offsets || (normalized.head_dim == 128 && normalized.mask == Mask::full &&
+             normalized.segments == nullptr && normalized.prefix_rows == 0 &&
+             normalized.kv_rows == normalized.rows && !normalized.prepare_only),
+             "flash::attend: sparse schedule requires square D=128 full attention without prefix/segments");
+  TELA_CHECK(bool(normalized.pooled_k)==bool(normalized.pooled_v),"flash::attend: missing adaptive KV centroid");
+  TELA_CHECK(!normalized.pooled_k || (normalized.head_dim==128 && normalized.mask==Mask::full &&
+      normalized.dtype==Dtype::bf16 && !normalized.segments && !normalized.prefix_rows && !normalized.tile_offsets &&
+      !normalized.key_bias && normalized.kv_rows==normalized.rows && normalized.adaptive_begin>=0 &&
+      normalized.adaptive_end<=normalized.rows && normalized.adaptive_begin<normalized.adaptive_end &&
+      normalized.adaptive_local_tiles>=0 && std::isfinite(normalized.adaptive_tau) && normalized.adaptive_tau>=0),
+      "flash::attend: invalid adaptive pooled attention arguments");
   const bool has_rope = (normalized.rope != nullptr && normalized.rope_pairs > 0);
   TELA_CHECK(!(has_rope && normalized.kv_rows != normalized.rows),
            "flash::attend: fused RoPE requires kv_rows == rows");

@@ -1,0 +1,1327 @@
+diff --git a/native/apps/magi2_forward/main.cpp b/native/apps/magi2_forward/main.cpp
+index 768ee35..bda1d90 100644
+--- a/native/apps/magi2_forward/main.cpp
++++ b/native/apps/magi2_forward/main.cpp
+@@ -109,6 +109,22 @@ int main(int argc,char** argv){
+       if(gib<1||gib>96)throw std::runtime_error("LiteCa cache must be 1..96 GiB");
+       options.liteca_cache_bytes=std::uint64_t(gib)<<30;
+     }
++    if(const char* env=std::getenv("TELA_MAGI2_FP4_ATTN"))options.fp4_attention=std::string(env)=="1";
++    if(const char* env=std::getenv("TELA_MAGI2_ADAPTIVE_ATTN"))options.adaptive_attention=std::string(env)=="1";
++    if(const char* env=std::getenv("TELA_MAGI2_ADAPTIVE_TAU"))options.adaptive_tau=real(env,"adaptive tau");
++    if(const char* env=std::getenv("TELA_MAGI2_ADAPTIVE_LOCAL_TILES"))options.adaptive_local_tiles=integer(env,"adaptive local tiles");
++    if(const char* env=std::getenv("TELA_MAGI2_ADAPTIVE_WARMUP"))options.adaptive_warmup_steps=integer(env,"adaptive warmup");
++    if(const char* env=std::getenv("TELA_MAGI2_ADAPTIVE_TAIL"))options.adaptive_tail_steps=integer(env,"adaptive tail");
++    if(const char* env=std::getenv("TELA_MAGI2_ADAPTIVE_MIN_ROWS"))options.adaptive_min_rows=integer(env,"adaptive min rows");
++    if(const char* env=std::getenv("TELA_MAGI2_SPECTRAL_SCALE"))options.spectral_scale=real(env,"spectral scale");
++    if(const char* env=std::getenv("TELA_MAGI2_SPECTRAL_SWITCH"))options.spectral_switch_step=integer(env,"spectral switch step");
++    if(const char* env=std::getenv("TELA_MAGI2_GRID_T"))options.grid_t=integer(env,"grid T");
++    if(const char* env=std::getenv("TELA_MAGI2_GRID_H"))options.grid_h=integer(env,"grid H");
++    if(const char* env=std::getenv("TELA_MAGI2_GRID_W"))options.grid_w=integer(env,"grid W");
++    if(const char* env=std::getenv("TELA_MAGI2_FUSED_EXPERT_IO"))options.fused_expert_io=std::string(env)=="1";
++    if(const char* env=std::getenv("TELA_MAGI2_ROOFLINE"))options.roofline_streaming=std::string(env)=="1";
++    if(const char* env=std::getenv("TELA_MAGI2_PCIE_GBPS"))options.assumed_pcie_gbps=real(env,"assumed PCIe GB/s");
++    if(const char* env=std::getenv("TELA_MAGI2_FP4_TFLOPS"))options.assumed_fp4_tflops=real(env,"assumed FP4 TFLOPS");
+     const char* cache_env=std::getenv("TELA_MAGI2_CACHE_GIB");
+     if(cache_env){
+       const int gib=integer(cache_env,"cache GiB");
+@@ -168,7 +184,7 @@ int main(int argc,char** argv){
+     CUDA_CHECK(cudaStreamSynchronize(s));
+     TensorView view{Dtype::f32,{rows,av_width},reinterpret_cast<const std::byte*>(host.data()),host.size()*sizeof(float),0};
+     std::vector<std::pair<std::string,TensorView>> tensors{{sample?"latents":"velocity",std::move(view)}};
+-    std::vector<std::pair<std::string,std::string>> meta{{"family","magi2"},{"stage",sample?"prepared_sequence_sampler":"single_transformer_forward"},{"compute",options.native_experts_fp4?"nvfp4_experts_experimental":"bf16_experimental"},{"liteca_requested",options.liteca?"mhc_online_experimental":"off"},{"expert_group_size",std::to_string(options.expert_group_size)},{"video_window_rows",std::to_string(options.video_window_rows)},{"dense_compute",options.native_dense_fp4?"nvfp4_when_packed":"bf16"},{"prefetch",options.prefetch_experts?"expert_double_buffer":"off"},{"packed_cache_bytes",std::to_string(options.expert_cache_bytes)}};
++    std::vector<std::pair<std::string,std::string>> meta{{"family","magi2"},{"stage",sample?"prepared_sequence_sampler":"single_transformer_forward"},{"compute",options.native_experts_fp4?"nvfp4_experts_experimental":"bf16_experimental"},{"liteca_requested",options.liteca?"mhc_online_experimental":"off"},{"expert_group_size",std::to_string(options.expert_group_size)},{"roofline_requested",options.roofline_streaming?"group_planner":"off"},{"spectral_scale",std::to_string(options.spectral_scale)},{"fp4_attention_requested",options.fp4_attention?"native_nvfp4_gqa":"off"},{"adaptive_attention_requested",options.adaptive_attention?"sol_style_experimental":"off"},{"video_window_rows",std::to_string(options.video_window_rows)},{"dense_compute",options.native_dense_fp4?"nvfp4_when_packed":"bf16"},{"prefetch",options.prefetch_experts?"expert_double_buffer":"off"},{"packed_cache_bytes",std::to_string(options.expert_cache_bytes)}};
+     write_safetensors(argv[4],tensors,meta);
+     std::cout<<(sample?"wrote sampled MAGI-2 latents: ":"wrote one MAGI-2 denoiser forward: ")<<argv[4]<<'\n';
+     return 0;
+diff --git a/native/src/kernels/attn/fp4_dense_120a.cu b/native/src/kernels/attn/fp4_dense_120a.cu
+index 4d96f4a..385d5ea 100644
+--- a/native/src/kernels/attn/fp4_dense_120a.cu
++++ b/native/src/kernels/attn/fp4_dense_120a.cu
+@@ -666,12 +666,13 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
+       continue;
+     }
+ 
+-    const auto* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(h) * p.tiles * (tile * head_dim);
+-    const auto* vg = static_cast<const char*>(p.ops.v) + std::size_t(h) * p.tiles * T::v_bytes;
+-    const auto* ksg = reinterpret_cast<const char*>(p.ops.k_scale) + std::size_t(h) * p.tiles * T::ks_bytes;
+-    const auto* vsg = T::has_v_sf ? (reinterpret_cast<const char*>(p.ops.v_sf) + std::size_t(h) * p.tiles * T::vs_bytes)
++    const int kv_h=p.src.kv_heads>0?h/(p.heads/p.src.kv_heads):h;
++    const auto* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(kv_h) * p.tiles * (tile * head_dim);
++    const auto* vg = static_cast<const char*>(p.ops.v) + std::size_t(kv_h) * p.tiles * T::v_bytes;
++    const auto* ksg = reinterpret_cast<const char*>(p.ops.k_scale) + std::size_t(kv_h) * p.tiles * T::ks_bytes;
++    const auto* vsg = T::has_v_sf ? (reinterpret_cast<const char*>(p.ops.v_sf) + std::size_t(kv_h) * p.tiles * T::vs_bytes)
+                                   : nullptr;
+-    const float* ks2_h = p.ops.k_tile_s2 + std::size_t(h) * p.tiles;
++    const float* ks2_h = p.ops.k_tile_s2 + std::size_t(kv_h) * p.tiles;
+ 
+     auto issue = [&](int slot, int tile_idx) {
+       constexpr int kc = T::k_bytes / 16, vc = T::v_bytes / 16;
+@@ -752,9 +753,43 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
+       const int h_ep = meta[1], row0_ep = meta[2] + warp * 16;
+       const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
+       if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
+-      store_dense_output<true, true>(
+-          o, l, row0_ep, gid, t4, h_ep, p.rows, p.src.queries, p.out_heads, p.order, p.out,
+-          [&](int d) { return *reinterpret_cast<const float2*>(p.ops.v_scale + h_ep * head_dim + d); }, p.ops.v_mean);
++      if(!p.src.kv_heads&&!p.src.centered_sink_logits){
++        store_dense_output<true, true>(
++            o, l, row0_ep, gid, t4, h_ep, p.rows, p.src.queries, p.out_heads, p.order, p.out,
++            [&](int d) { return *reinterpret_cast<const float2*>(p.ops.v_scale + h_ep * head_dim + d); }, p.ops.v_mean);
++      }else{
++        // l includes the FP4 probability packing offset 2^shift.
++        // Reconstruct natural LSE, compare the *centered* learned zero-value
++        // sink to it, then scale the BF16-rounded value output.
++#pragma unroll
++        for(int rr=0;rr<2;++rr){
++          l[rr]+=__shfl_xor_sync(0xffffffffu,l[rr],1);
++          l[rr]+=__shfl_xor_sync(0xffffffffu,l[rr],2);
++        }
++#pragma unroll
++        for(int rr=0;rr<2;++rr){
++          const int row=row0_ep+gid+8*rr;
++          if(row>=p.rows||row>=p.src.queries)continue;
++          const float inv=1.f/fmaxf(l[rr],1e-30f);
++          float mass=1.f;
++          if(p.src.centered_sink_logits){
++            const float sink=p.src.centered_sink_logits[std::size_t(row)*p.heads+h_ep];
++            const float lse=(m[rr]-Fp4Traits<Fp4PvMode::fp4>::shift)*0.6931471805599453f+logf(fmaxf(l[rr],1e-30f));
++            const float z=lse-sink,t=expf(-fabsf(z));
++            mass=z>=0?1.f/(1.f+t):t/(1.f+t);
++          }
++          __nv_bfloat16* dst=p.out+(std::size_t(row)*p.out_heads+h_ep)*head_dim+2*t4;
++#pragma unroll
++          for(int nt=0;nt<16;++nt){
++            const int dim=nt*8+2*t4;
++            const float2 vs=*reinterpret_cast<const float2*>(p.ops.v_scale+kv_h*head_dim+dim);
++            const float2 vm=*reinterpret_cast<const float2*>(p.ops.v_mean+kv_h*head_dim+dim);
++            const auto v=__floats2bfloat162_rn(o[nt][2*rr]*inv*vs.x+vm.x,o[nt][2*rr+1]*inv*vs.y+vm.y);
++            const auto f=__bfloat1622float2(v);
++            *reinterpret_cast<__nv_bfloat162*>(dst+nt*8)=__floats2bfloat162_rn(f.x*mass,f.y*mass);
++          }
++        }
++      }
+       if (next_tile < p.total_tiles) __syncthreads();
+     } else {
+       std::uint32_t o16[16][2];
+@@ -989,6 +1024,10 @@ void run_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows,
+                         Shape shape, Fp4PvMode pv_mode, __nv_bfloat16* out, cudaStream_t stream, int out_heads,
+                         int kv_rows) {
+   if (!ptx::device_has_fp4()) throw std::runtime_error("mma_fp4 requires Blackwell (sm_120 / sm_121)");
++  if(src.kv_heads>0&&(heads%src.kv_heads||order||src.input!=Input::normed||pv_mode!=Fp4PvMode::fp4))
++    throw std::runtime_error("native FP4 GQA requires normed separate tensors, no order, FP4 PV");
++  if(src.centered_sink_logits&&(order||pv_mode!=Fp4PvMode::fp4||src.input!=Input::normed))
++    throw std::runtime_error("native FP4 attention sink requires normed FP4 PV without order");
+   const int eff_out_heads = out_heads > 0 ? out_heads : heads;
+   const int eff_kv = kv_rows > 0 ? kv_rows : rows;
+   const Fp4Params params{src, order, ops, rows, eff_kv, div_up(eff_kv, tile), heads, eff_out_heads, out, k_pv_tau,
+diff --git a/native/src/kernels/attn/phases.h b/native/src/kernels/attn/phases.h
+index d027299..c86b898 100644
+--- a/native/src/kernels/attn/phases.h
++++ b/native/src/kernels/attn/phases.h
+@@ -35,6 +35,11 @@ struct Source {
+   int queries = 0;
+   bool reuse_tail = false;
+   long long kv_row_stride = 0;
++  // Optional native FP4 GQA: packed KV operands allocated/prepared for
++  // kv_heads, Q and output for heads. Pre-adjusted sink logits per query
++  // row and Q head (natural logit units after subtracting key centering).
++  int kv_heads=0;
++  const float* centered_sink_logits=nullptr;
+ };
+ 
+ struct DenseOperands {
+diff --git a/native/src/kernels/flash/flash.cu b/native/src/kernels/flash/flash.cu
+index eaa8441..59c918c 100644
+--- a/native/src/kernels/flash/flash.cu
++++ b/native/src/kernels/flash/flash.cu
+@@ -356,8 +356,8 @@ constexpr int smem_bytes_for =
+ template <int D, int warps>
+ constexpr int min_ctas_for = (D == 64) ? 2 : ((D == 72 && warps == 8) ? 1 : (warps == 4 ? 2 : 1));
+ 
+-template <int D, int warps, bool is_causal, class T>
+-__global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_kernel(Args a, int max_tiles) {
++template <int D, int warps, bool is_causal, class T, bool Adaptive=false>
++__global__ void __launch_bounds__(warps * 32, (Adaptive?1:min_ctas_for<D, warps>)) attend_kernel(Args a, int max_tiles) {
+   using Tr = Traits<T>;
+   using Vec2 = typename Tr::Vec2;
+   constexpr int D_pad = k_pad<D>;
+@@ -452,9 +452,69 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
+   const int n_prefix_tiles = (prefix_rows + k_tile - 1) / k_tile;
+   const int max_seg_k = is_causal ? min(kv_len, q_local0 + Br) : kv_len;
+   const int sparse_begin = a.tile_offsets ? a.tile_offsets[tile_idx] : 0;
+-  const int total_tiles = a.tile_offsets ? a.tile_offsets[tile_idx + 1] - sparse_begin
+-                                        : n_prefix_tiles + (max_seg_k + k_tile - 1) / k_tile;
++  const int key_tiles = (kv_len+k_tile-1)/k_tile;
++  int total_tiles = a.tile_offsets ? a.tile_offsets[tile_idx + 1] - sparse_begin
++                                  : n_prefix_tiles + (max_seg_k + k_tile - 1) / k_tile;
++  int exact_count=key_tiles;
++  bool routed=false;
++  int* exact_list=nullptr;
++  float* selected=nullptr;
++  if constexpr(Adaptive){
++    // This specialization is square, full D=128. On-chip proxy map per
++    // CTA, not a global O(H*Ntiles^2) allocation. Scores use centroid dot
++    // products; all queries and keys outside generated video stay exact.
++    exact_list=reinterpret_cast<int*>(smem+smem_bytes_for<D,warps>);
++    selected=reinterpret_cast<float*>(exact_list+key_tiles);
++    const int q_end=min(q_local0+Br,kv_len);
++    if(q_local0>=a.adaptive_begin&&q_end<=a.adaptive_end){
++      __shared__ float qmean[128],sum_w[4],sq_w[4];
++      __shared__ int count_w[4],exact_shared,omit_shared;
++      const T* qs=reinterpret_cast<const T*>(a.q)+std::size_t(h)*a.head_stride;
++      float sum=0.f;
++      for(int r=q_local0;r<q_end;++r)sum+=Tr::to_f(qs[std::size_t(r)*a.row_stride+tid]);
++      qmean[tid]=sum/float(q_end-q_local0);
++      __syncthreads();
++      const T* km=reinterpret_cast<const T*>(a.pooled_k)+std::size_t(kv_h)*D;
++      float sm=0.f,sq=0.f;int count=0;
++      for(int j=warp;j<key_tiles;j+=warps){
++        float dot=0.f;
++        for(int d=lane;d<D;d+=32)dot=fmaf(qmean[d],Tr::to_f(km[std::size_t(j)*a.kv_heads*D+d]),dot);
++        for(int off=16;off;off>>=1)dot+=__shfl_down_sync(0xffffffff,dot,off);
++        if(lane==0){
++          dot/=sqrtf(float(D));selected[j]=dot;
++          if(j*k_tile>=a.adaptive_begin&&min((j+1)*k_tile,kv_len)<=a.adaptive_end){
++            sm+=dot;sq=fmaf(dot,dot,sq);++count;
++          }
++        }
++      }
++      if(lane==0){sum_w[warp]=sm;sq_w[warp]=sq;count_w[warp]=count;}
++      __syncthreads();
++      if(tid==0){
++        float avg=0.f,sqsum=0.f;int n=0;
++        for(int w=0;w<warps;++w){avg+=sum_w[w];sqsum+=sq_w[w];n+=count_w[w];}
++        avg=n?avg/n:0.f;
++        const float sd=n?sqrtf(fmaxf(0.f,sqsum/n-avg*avg)):0.f;
++        const float threshold=avg+a.adaptive_tau*sd;
++        int kept=0;
++        for(int j=0;j<key_tiles;++j){
++          const int distance=j>tile_idx?j-tile_idx:tile_idx-j;
++          const bool protect=j*k_tile<a.adaptive_begin||min((j+1)*k_tile,kv_len)>a.adaptive_end;
++          // Near-diagonal tiles and protected keys always retain token-level attention.
++          const bool exact=protect||distance<=a.adaptive_local_tiles||!isfinite(threshold)||
++                            !isfinite(selected[j])||selected[j]>=threshold;
++          selected[j]=exact?1.f:0.f;
++          if(exact)exact_list[kept++]=j;
++        }
++        exact_shared=kept;omit_shared=key_tiles-kept;
++      }
++      __syncthreads();
++      exact_count=exact_shared;
++      routed=omit_shared>0;
++      if(routed)total_tiles=exact_count+(key_tiles+k_tile-1)/k_tile;
++    }
++  }
+   auto physical_tile = [&](int logical) {
++    if constexpr(Adaptive)if(routed&&logical<exact_count)return exact_list[logical];
+     return a.tile_indices ? a.tile_indices[sparse_begin + logical] : logical;
+   };
+ 
+@@ -483,6 +543,11 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
+   };
+ 
+   auto issue_half = [&](int logical, bool is_v, uint32_t slot_base) {
++    if constexpr(Adaptive)if(routed&&logical>=exact_count){
++      const T* pool=reinterpret_cast<const T*>(is_v?a.pooled_v:a.pooled_k)+std::size_t(kv_h)*D;
++      issue_tile(pool,(logical-exact_count)*k_tile,key_tiles,std::size_t(a.kv_heads)*D,slot_base);
++      return;
++    }
+     const int t = physical_tile(logical);
+     if (t < n_prefix_tiles) {
+       issue_tile(is_v ? pv_base : pk_base, t * k_tile, prefix_rows, std::size_t(D), slot_base);
+@@ -526,6 +591,21 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
+   };
+ 
+   auto apply_mask = [&](int logical, float (&s)[8][4]) {
++    if constexpr(Adaptive)if(routed&&logical>=exact_count){
++      // Each omitted block contributes a synthetic key/value centroid with
++      // multiplicity equal to its original token count. Keep the exact
++      // tile's contribution once, and correct the remaining softmax mass.
++      const int pool0=(logical-exact_count)*k_tile;
++#pragma unroll
++      for(int nt=0;nt<8;++nt){
++        const int c0=pool0+nt*8+2*t4,c1=c0+1;
++        if(c0>=key_tiles||selected[c0]!=0.f)s[nt][0]=s[nt][2]=-INFINITY;
++        else {const float b=logf(float(min(k_tile,kv_len-c0*k_tile)))*bias_to_logit;s[nt][0]+=b;s[nt][2]+=b;}
++        if(c1>=key_tiles||selected[c1]!=0.f)s[nt][1]=s[nt][3]=-INFINITY;
++        else {const float b=logf(float(min(k_tile,kv_len-c1*k_tile)))*bias_to_logit;s[nt][1]+=b;s[nt][3]+=b;}
++      }
++      return;
++    }
+     const int t = physical_tile(logical);
+     if (t < n_prefix_tiles) {
+       mask_tail(t * k_tile, prefix_rows, s);
+@@ -661,16 +741,23 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
+   }
+ }
+ 
+-template <int D, int warps, bool is_causal, class T>
++template <int D, int warps, bool is_causal, class T, bool Adaptive=false>
+ void launch_attend(const Args& a, cudaStream_t stream) {
+-  constexpr int bytes = smem_bytes_for<D, warps>;
+-  if constexpr (bytes >= 32 * 1024) configure_smem<attend_kernel<D, warps, is_causal, T>, true>(bytes);
++  const int bytes = smem_bytes_for<D, warps>+(Adaptive?8*((a.kv_rows+k_tile-1)/k_tile):0);
++  if constexpr(Adaptive){
++    // Leave headroom for static shared statistics; overly-long sequences
++    // fall back to the unchanged dense specialization.
++    if(bytes+2048>kernels::device_smem_per_block_optin()){
++      launch_attend<D,warps,is_causal,T,false>(a,stream);return;
++    }
++  }
++  if (bytes >= 32 * 1024) configure_smem<attend_kernel<D, warps, is_causal, T,Adaptive>, true>(bytes);
+   constexpr int Br = warps * 16;
+   const int segs = (a.segments != nullptr && a.segment_count > 0) ? a.segment_count : 1;
+   const int max_tiles = (a.rows + segs * (Br - 1)) / Br;
+   if (max_tiles <= 0) return;
+   const dim3 grid(max_tiles, a.q_heads);
+-  attend_kernel<D, warps, is_causal, T><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
++  attend_kernel<D, warps, is_causal, T,Adaptive><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
+   CUDA_CHECK(cudaGetLastError());
+ }
+ 
+@@ -689,6 +776,7 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
+   // D<=72 uses 8 warps (Br=128) when 2 CTAs fit in SMEM; D=128 uses 4 warps (Br=64) so 2 CTAs fit in 100 KB SMEM at 0 spills.
+   if constexpr (D == 128) {
+     if (a.mask == Mask::causal) launch_attend<128, 4, true, T>(a, stream);
++    else if(a.pooled_k)launch_attend<128,4,false,T,true>(a,stream);
+     else launch_attend<128, 4, false, T>(a, stream);
+     return;
+   } else {
+@@ -748,6 +836,13 @@ void attend(const Args& args, cudaStream_t stream) {
+              normalized.segments == nullptr && normalized.prefix_rows == 0 &&
+              normalized.kv_rows == normalized.rows && !normalized.prepare_only),
+              "flash::attend: sparse schedule requires square D=128 full attention without prefix/segments");
++  TELA_CHECK(bool(normalized.pooled_k)==bool(normalized.pooled_v),"flash::attend: missing adaptive KV centroid");
++  TELA_CHECK(!normalized.pooled_k || (normalized.head_dim==128 && normalized.mask==Mask::full &&
++      normalized.dtype==Dtype::bf16 && !normalized.segments && !normalized.prefix_rows && !normalized.tile_offsets &&
++      !normalized.key_bias && normalized.kv_rows==normalized.rows && normalized.adaptive_begin>=0 &&
++      normalized.adaptive_end<=normalized.rows && normalized.adaptive_begin<normalized.adaptive_end &&
++      normalized.adaptive_local_tiles>=0 && std::isfinite(normalized.adaptive_tau) && normalized.adaptive_tau>=0),
++      "flash::attend: invalid adaptive pooled attention arguments");
+   const bool has_rope = (normalized.rope != nullptr && normalized.rope_pairs > 0);
+   TELA_CHECK(!(has_rope && normalized.kv_rows != normalized.rows),
+            "flash::attend: fused RoPE requires kv_rows == rows");
+diff --git a/native/src/kernels/flash/flash.h b/native/src/kernels/flash/flash.h
+index 6bf2f36..02e1baf 100644
+--- a/native/src/kernels/flash/flash.h
++++ b/native/src/kernels/flash/flash.h
+@@ -59,6 +59,13 @@ struct Args {
+   // unique, at least one per query tile). Arrays are device memory.
+   const std::int32_t* tile_offsets = nullptr;
+   const std::int32_t* tile_indices = nullptr;
++  // Adaptive 64-key blocks: separate [ceil(kv_rows/64), kv_heads,128]
++  // centroids. Dynamic thresholding is on-chip per Q block/head. Protected
++  // rows are all outside [adaptive_begin,adaptive_end).
++  const __nv_bfloat16* pooled_k = nullptr;
++  const __nv_bfloat16* pooled_v = nullptr;
++  int adaptive_begin=0,adaptive_end=0,adaptive_local_tiles=1;
++  float adaptive_tau=1.f;
+ 
+   Args& causal() noexcept {
+     mask = Mask::causal;
+diff --git a/native/src/models/magi2/forward.cu b/native/src/models/magi2/forward.cu
+index 1d15af2..2b6dbde 100644
+--- a/native/src/models/magi2/forward.cu
++++ b/native/src/models/magi2/forward.cu
+@@ -1,5 +1,8 @@
+ #include "models/magi2/forward.h"
+ #include "models/common/liteca.h"
++#include "models/common/spectral.h"
++#include "models/common/spectral_kernels.h"
++#include "gpu/memory_plan.h"
+ #include "core/check.h"
+ #include "core/cuda_raii.h"
+ #include "core/safetensors.h"
+@@ -7,6 +10,8 @@
+ #include "kernels/linear/blas.h"
+ #include "kernels/linear/linear.h"
+ #include "kernels/flash/flash.h"
++#include "kernels/attn/phases.h"
++#include "kernels/common/launch.cuh"
+ #include "kernels/moe/moe.h"
+ 
+ #include <cuda_bf16.h>
+@@ -494,7 +499,8 @@ __global__ void gate_reorder(const B* seq,const float* gate,const std::uint32_t*
+ // query blocks stay full. This is NOT content-adaptive Sol Attention.
+ struct AttentionTiles {
+   Device<std::int32_t> offsets,indices;
+-  AttentionTiles(int rows,int video,int locked,int radius,int anchor_stride,S s){
++  int video_rows{},locked_rows{};
++  AttentionTiles(int rows,int video,int locked,int radius,int anchor_stride,S s):video_rows(video),locked_rows(locked){
+     if(!radius)return;
+     if(video<=0||video>rows||locked<0||locked>video||radius<0||anchor_stride<0)
+       throw std::runtime_error("magi2 invalid sparse video range");
+@@ -522,9 +528,56 @@ struct AttentionTiles {
+     CUDA_CHECK(cudaStreamSynchronize(s));
+   }
+ };
++// Centroids reuse original GQA KV heads; no 8x expansion to query heads.
++__global__ void pool_adaptive_kv(const B* k,const B* v,B* pk,B* pv,int valid,int heads){
++  const int tile=int(blockIdx.x),h=int(blockIdx.y),d=int(threadIdx.x);
++  const int begin=tile*64,end=min(begin+64,valid);
++  float sk=0.f,sv=0.f;
++  for(int row=begin;row<end;++row){
++    const auto i=(std::size_t(row)*heads+h)*128+d;
++    sk+=f(k[i]);sv+=f(v[i]);
++  }
++  const auto out=(std::size_t(tile)*heads+h)*128+d;
++  pk[out]=b(sk/float(end-begin));pv[out]=b(sv/float(end-begin));
++}
++__global__ void centered_sinks(const B* q,const float* mean,const float* sinks,float* out,int rows,int qh,int kh){
++  const auto task=std::size_t(blockIdx.x)*4+threadIdx.x/32;
++  const int lane=int(threadIdx.x)&31;
++  if(task>=std::size_t(rows)*qh)return;
++  const int h=int(task%qh),kv=h/(qh/kh);
++  float dot=0.f;
++  for(int d=lane;d<128;d+=32)dot=fmaf(f(q[task*128+d]),mean[kv*128+d],dot);
++  for(int off=16;off;off>>=1)dot+=__shfl_down_sync(0xffffffff,dot,off);
++  if(!lane)out[task]=sinks[h]-dot*0.08838834764831845f;
++}
++void native_fp4_gqa(const flash::Args& full,int begin,int end,S s){
++  const int n=end-begin;
++  if(n<=0){flash::attend(full,s);return;}
++  const int qh=full.q_heads,kh=full.kv_heads;
++  // One set of quantized operands per KV head; queries mapped in the native
++  // SM120 kernel. No GQA expansion. Preserve exact protected *query* rows.
++  attn::Source src{};src.q=full.q+std::size_t(begin)*full.row_stride;src.k=full.k;src.v=full.v;
++  src.row_stride=full.row_stride;src.kv_row_stride=full.kv_row_stride;src.head_stride=128;
++  src.input=attn::Input::normed;src.queries=n;src.kv_heads=kh;
++  Device<std::uint8_t> mem(attn::dense_bytes(attn::Path::mma_fp4,full.kv_rows,kh));
++  auto packed=attn::carve_dense(attn::Path::mma_fp4,mem.get(),full.kv_rows,kh);
++  attn::prepare_dense_fp4_120a(src,nullptr,full.kv_rows,kh,packed,attn::Fp4PvMode::fp4,s);
++  Device<float> sink(size(n,qh));
++  centered_sinks<<<int((sink.n+3)/4),128,0,s>>>(src.q,packed.k_mean,full.head_sinks,sink.get(),n,qh,kh);launch_check();
++  src.centered_sink_logits=sink.get();
++  attn::Device device{kernels::device_sm_count(),std::size_t(kernels::device_smem_per_sm()),kernels::device_l2_bytes()};
++  attn::run_dense_fp4_120a(src,nullptr,n,qh,packed,attn::pick_fp4_shape_120a(device,attn::Fp4PvMode::fp4),
++      attn::Fp4PvMode::fp4,full.out+std::size_t(begin)*qh*128,s,qh,full.kv_rows);
++  auto exact=[&](int first,int count){
++    if(!count)return;auto a=full;a.q+=std::size_t(first)*a.row_stride;
++    a.out+=std::size_t(first)*qh*128;a.rows=count;
++    flash::attend(a,s);
++  };
++  exact(0,begin);exact(end,full.rows-end);
++}
+ void attention(const ArchConfig& a,const Safetensors& ws,const std::string& p,const Groups& g,int ng,
+                const B* h,B* out,const std::uint32_t* perm,const float2* rope,int pairs,
+-               int valid,int chunk,bool native_dense,const AttentionTiles* tiles,S s) {
++               int valid,int chunk,bool native_dense,const AttentionTiles* tiles,const ForwardOptions* adaptive,S s) {
+   const int c=a.hidden,qh=a.attention_q,kh=a.attention_kv,d=a.attention_head_dim;
+   const int qcols=qh*d,kcols=kh*d,wide=qcols+2*kcols,rows=g.rows;
+   Device<B> x(size(rows,c));group_rms(ws,p+"pre_norm.weight",g,ng,h,x.get(),c,s);
+@@ -542,8 +595,18 @@ void attention(const ArchConfig& a,const Safetensors& ws,const std::string& p,co
+   args.q_heads=qh;args.kv_heads=kh;args.head_dim=d;
+   args.row_stride=qcols;args.kv_row_stride=kcols;args.head_stride=d;args.kv_head_stride=d;
+   args.mask=flash::Mask::full;args.out=seq.get();args.head_sinks=sinks.get();
+-  if(tiles){args.tile_offsets=tiles->offsets.get();args.tile_indices=tiles->indices.get();}
+-  flash::attend(args,s);
++  Device<B> pooled_k,pooled_v;
++  if(tiles&&adaptive&&adaptive->fp4_attention&&tiles->video_rows>tiles->locked_rows){
++    native_fp4_gqa(args,tiles->locked_rows,tiles->video_rows,s);
++  }else if(tiles&&adaptive&&adaptive->adaptive_attention&&tiles->video_rows>tiles->locked_rows){
++    const int nt=(valid+63)/64;
++    pooled_k=Device<B>(size(nt,kcols));pooled_v=Device<B>(size(nt,kcols));
++    pool_adaptive_kv<<<dim3(nt,kh),128,0,s>>>(k.get(),v.get(),pooled_k.get(),pooled_v.get(),valid,kh);launch_check();
++    args.pooled_k=pooled_k.get();args.pooled_v=pooled_v.get();
++    args.adaptive_begin=tiles->locked_rows;args.adaptive_end=tiles->video_rows;
++    args.adaptive_tau=adaptive->adaptive_tau;args.adaptive_local_tiles=adaptive->adaptive_local_tiles;
++  }else if(tiles){args.tile_offsets=tiles->offsets.get();args.tile_indices=tiles->indices.get();}
++  if(!(tiles&&adaptive&&adaptive->fp4_attention&&tiles->video_rows>tiles->locked_rows))flash::attend(args,s);
+   Device<B> sorted(size(rows,qcols));
+   gate_reorder<<<grids(sorted.n),k_threads,0,s>>>(seq.get(),gate.get(),perm,sorted.get(),qh,d,sorted.n);launch_check();
+   group_linear(ws,p+"linear_proj.weight",g,ng,sorted.get(),out,qcols,c,s,native_dense,chunk);
+@@ -599,6 +662,35 @@ __global__ void scatter_expert(float* acc,const B* out,const std::int32_t* tok,c
+     const auto r=i/d,j=i%d;acc[std::size_t(tok[r])*d+j]+=wt[dst[r]]*f(out[i]);
+   }
+ }
++struct ExpertRows { std::size_t begin;int n; };
++__global__ void batch_gather_experts(const B* head,const std::int32_t* tok,const ExpertRows* jobs,B* input,int chunk,int d){
++  const int j=int(blockIdx.y),n=jobs[j].n;
++  for(std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<std::size_t(n)*d;i+=std::size_t(gridDim.x)*blockDim.x)
++    input[std::size_t(j)*chunk*d+i]=head[std::size_t(tok[jobs[j].begin+i/d])*d+i%d];
++}
++__global__ void batch_swiglu7(const B* input,B* act,const ExpertRows* jobs,int chunk,int width){
++  const int j=int(blockIdx.y),n=jobs[j].n;
++  const B* src=input+std::size_t(j)*chunk*2*width;B* dst=act+std::size_t(j)*chunk*width;
++  for(std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<std::size_t(n)*width;i+=std::size_t(gridDim.x)*blockDim.x){
++    const auto r=i/width,col=i%width;
++    const float g=fminf(f(src[r*2*width+col]),7.f),u=fminf(fmaxf(f(src[r*2*width+width+col]),-7.f),7.f);
++    dst[i]=b(g*sig(1.702f*g)*(u+1.f));
++  }
++}
++__global__ void batch_scatter_pairs(const B* output,const std::int32_t* pair_dst,const ExpertRows* jobs,B* pairs,int chunk,int d){
++  const int j=int(blockIdx.y),n=jobs[j].n;
++  const B* src=output+std::size_t(j)*chunk*d;
++  for(std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<std::size_t(n)*d;i+=std::size_t(gridDim.x)*blockDim.x)
++    pairs[std::size_t(pair_dst[jobs[j].begin+i/d])*d+i%d]=src[i];
++}
++__global__ void combine_pair_outputs(const B* pairs,const float* weights,B* routed,int split,int d,int h,int topk,std::size_t n){
++  for(std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=std::size_t(gridDim.x)*blockDim.x){
++    const auto r=i/d,c=i%d;float sum=0.f;
++    // Deterministic top-k-slot order, no atomics or cross-expert write races.
++    for(int k=0;k<topk;++k)sum+=weights[r*topk+k]*f(pairs[(r*topk+k)*d+c]);
++    routed[r*split+h*d+c]=b(sum);
++  }
++}
+ __global__ void store_head(const float* acc,B* routed,int split,int d,int h,std::size_t n){
+   for(std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=std::size_t(gridDim.x)*blockDim.x)
+     routed[(i/d)*split+h*d+i%d]=b(acc[i]);
+@@ -656,23 +748,91 @@ struct ExpertSlot {
+      native_gu(2*f,d,fp4&&enabled),native_dw(d,f,fp4&&enabled),
+      ready(gpu::Event::create()),consumed(gpu::Event::create()){}
+ };
++// Batched expert DMA: one Tela uploader submission for all requested
++// packed gate/up/down slices. Adjacent source spans can be coalesced by
++// PinnedUploader::upload_batch, including its mapped-file direct IO path.
++struct RepackJob {
++  const std::uint32_t* q;const std::uint32_t* sc;
++  std::uint32_t* out_q;std::uint32_t* out_sc;float* global;
++  int rows,k64;std::size_t words;float gs;
++};
++__global__ void repack_native_batch(const RepackJob* jobs,int count){
++  const int j=int(blockIdx.y);if(j>=count)return;
++  const auto job=jobs[j];
++  const auto i0=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;
++  const auto stride=std::size_t(gridDim.x)*blockDim.x;
++  for(std::size_t i=i0;i<job.words;i+=stride){
++    const auto v=job.q[i];job.out_q[i]=((v&0xf0f0f0f0u)>>4)|((v&0x0f0f0f0fu)<<4);
++  }
++  for(std::size_t i=i0;i<std::size_t(job.rows)*job.k64;i+=stride){
++    const auto bk=i/job.rows,row=i%job.rows;
++    const auto from=(((row/128)*job.k64+bk)*32+row%32)*4+(row%128)/32;
++    job.out_sc[i]=job.sc[from];
++  }
++  if(i0==0)*job.global=job.gs;
++}
++struct BatchIo {
++  int max_jobs;
++  std::size_t q_stride,sc_stride;
++  Device<std::uint8_t> q,sc;
++  Device<RepackJob> descriptors;
++  std::vector<std::unique_ptr<std::vector<RepackJob>>> pending;
++  BatchIo(int batch,int d,int f):max_jobs(2*batch),q_stride(size(2*f,d)/2),
++      sc_stride(size(2*f,d)/16),q(product(q_stride,max_jobs)),sc(product(sc_stride,max_jobs)),descriptors(max_jobs){}
++  std::uint64_t load(const ExpertBank& gu,const ExpertBank& dw,
++                    const std::vector<std::pair<std::size_t,ExpertSlot*>>& fresh,S s,PinnedUploader* uploader){
++    if(fresh.empty())return 0;
++    if(fresh.size()*2>std::size_t(max_jobs))throw std::runtime_error("magi2 batched IO overflow");
++    auto list=std::make_unique<std::vector<RepackJob>>(max_jobs);
++    std::vector<DevCopy> copies;copies.reserve(fresh.size()*4);
++    int j=0;std::uint64_t bytes=0;
++    auto enqueue=[&](const ExpertBank& bank,std::size_t expert,NativeFp4& dst){
++      const auto n=size(bank.rows,bank.cols);
++      if(!bank.quantized()||expert>=std::size_t(bank.experts)||n/2>q_stride||n/16>sc_stride)
++        throw std::runtime_error("invalid batched NVFP4 bank");
++      auto* dq=q.get()+std::size_t(j)*q_stride;auto* ds=sc.get()+std::size_t(j)*sc_stride;
++      const auto* sq=bank.packed->data+expert*n/2;const auto* ss=bank.scales->data+expert*n/16;
++      copies.push_back({dq,bank.owner->slice(sq,n/2)});
++      copies.push_back({ds,bank.owner->slice(ss,n/16)});
++      (*list)[j++]={reinterpret_cast<const std::uint32_t*>(dq),reinterpret_cast<const std::uint32_t*>(ds),
++        static_cast<std::uint32_t*>(dst.w.codes),reinterpret_cast<std::uint32_t*>(const_cast<std::uint8_t*>(dst.w.block_scale)),
++        dst.w.scale,bank.rows,bank.cols/64,n/8,read_global(*bank.global,expert)};
++      bytes+=n/2+n/16;
++    };
++    for(const auto& [bank,slot]:fresh){enqueue(gu,bank,slot->native_gu);enqueue(dw,bank,slot->native_dw);}
++    if(uploader)uploader->upload_batch(copies,s);
++    else for(const auto& c:copies)CUDA_CHECK(cudaMemcpyAsync(c.dst_dev,c.src.ptr(),c.src.bytes,cudaMemcpyHostToDevice,s));
++    pending.push_back(std::move(list));
++    descriptors.copy(pending.back()->data(),s);
++    repack_native_batch<<<dim3(grids(q_stride/4),unsigned(j)),k_threads,0,s>>>(descriptors.get(),j);launch_check();
++    return bytes;
++  }
++};
+ // Stable packed residency across denoising steps. Give each MoE layer a
+ // cache quota and admit its most-used experts first. A scan-order LRU or a
+ // prefix-only cache is pathological for this model larger than device RAM.
+ // The reserve is a guard rather than a guarantee against later OOMs.
+ struct NativeCache {
+-  std::uint64_t capacity{},reserve{},used{},hits{},misses{},quota{};
++  std::uint64_t capacity{},reserve{},used{},hits{},misses{},quota{},dma_bytes{},dma_batches{};
++  int planned_group=0;
++  bool planned_prefetch=false;
++
+   std::unordered_map<int,std::uint64_t> layer_used;
+   Groups sequence_groups;
+   std::vector<std::uint32_t> sequence_perm_host;
+   Device<std::uint32_t> sequence_perm;
+   Device<float2> sequence_rope;
+   Device<B> text_state;
++  void reset_sequence(){
++    sequence_groups=Groups{};sequence_perm_host.clear();
++    sequence_perm=Device<std::uint32_t>();sequence_rope=Device<float2>();text_state=Device<B>();
++  }
+ 
+   // Keep pinned upload ring, workers and copy stream for the entire request.
+   // Recreating two 64 MiB pinned buffers and worker pool 576 times is costly.
+   gpu::Stream copy_stream;
+   std::unique_ptr<PinnedUploader> uploader;
++  std::unique_ptr<BatchIo> batch_io;
+   void ensure_uploader(){
+     if(!uploader){
+       copy_stream=gpu::Stream::create(true,true);
+@@ -685,6 +845,54 @@ struct NativeCache {
+     return std::uint64_t(linear::nvfp4::weight_bytes(2*fdim,d,false))
+            +linear::nvfp4::weight_bytes(d,fdim,false);
+   }
++  // Adapt Tela's Roofline ring planner to streamed groups of sparse expert
++  // banks rather than dense whole layers. Assumed rates are explicit tuning
++  // inputs. Choose a group size and ring residency within available VRAM.
++  void plan_streaming(int max_group,int chunk,int d,int fdim,int rows,int topk,int experts_per_head,
++                      int total_experts,std::size_t moe_layers,double pcie,double tflops){
++    if(planned_group)return;
++    if(max_group<2||max_group>32||!std::isfinite(pcie)||pcie<=0||
++       !std::isfinite(tflops)||tflops<=0||!moe_layers)throw std::runtime_error("invalid magi2 roofline assumptions");
++    std::size_t free{},total{};CUDA_CHECK(cudaMemGetInfo(&free,&total));
++    const std::size_t avail=free>reserve?free-reserve:0;
++    const auto bank=std::size_t(bank_bytes(d,fdim));
++    const auto raw=std::size_t(2)*size(2*fdim,d)*9/16;
++    const auto activation=std::size_t(chunk)*(2*d+3*fdim)*sizeof(B)
++           +std::max(linear::nvfp4::coded_bytes(linear::Input::plain,chunk,d),
++                     linear::nvfp4::coded_bytes(linear::Input::plain,chunk,fdim));
++    const auto expert_count=std::size_t(total_experts)*moe_layers;
++    const double tokens=double(rows)*topk/experts_per_head;
++    double best=std::numeric_limits<double>::infinity(),chosen_dma=0,chosen_compute=0;
++    std::uint64_t cap=capacity;
++    std::vector<int> candidates{2,4,8,16,32,max_group};
++    std::sort(candidates.begin(),candidates.end());candidates.erase(std::unique(candidates.begin(),candidates.end()),candidates.end());
++    for(const int g:candidates){
++      if(g>max_group)continue;
++      const auto fixed=std::size_t(g)*(raw+activation);
++      if(fixed>=avail)continue;
++      const auto slot=std::size_t(g)*bank;
++      const auto groups=(expert_count+g-1)/g;
++      std::vector<std::size_t> layers(groups,slot);
++      if(expert_count%g)layers.back()=(expert_count%g)*bank;
++      const auto budget=std::min<std::size_t>(avail-fixed,std::size_t(capacity)+2*slot);
++      if(budget<slot)continue;
++      const double dma=double(slot)/(pcie*1e6);
++      const double compute=double(g)*tokens*(6.0*d*fdim)/(tflops*1e9);
++      const auto plan=vram::pick_ring_plan(budget,layers,slot,pcie,compute);
++      const bool overlap=plan.ring_slots==2;
++      const auto resident=std::min<std::uint64_t>(capacity,std::uint64_t(plan.resident_layers)*slot);
++      const double resident_groups=std::min(double(groups),double(resident)/slot);
++      // Account for independent quantization, gather/scatter and host dispatch
++      // overhead heuristically. Not a measured latency prediction.
++      const double score=resident_groups*compute+(double(groups)-resident_groups)*
++         (overlap?std::max(dma,compute):dma+compute)+double(groups)*0.015;
++      if(score<best){best=score;planned_group=g;planned_prefetch=overlap;cap=resident;chosen_dma=dma;chosen_compute=compute;}
++    }
++    if(!planned_group){planned_group=1;planned_prefetch=false;cap=0;}
++    if(!used){capacity=cap;quota=moe_layers?cap/moe_layers:0;}
++    std::fprintf(stderr,"magi2 roofline estimates: group=%d, copy slots=%d, cache cap=%.2f GiB, predicted group DMA=%.3f ms compute=%.3f ms (assumptions %.1f GB/s, %.1f TFLOP/s)\n",
++      planned_group,planned_prefetch?2:1,double(capacity)/(1ull<<30),chosen_dma,chosen_compute,pcie,tflops);
++  }
+   std::vector<bool> select(int layer,const std::vector<std::int32_t>& counts,int d,int fdim){
+     std::vector<bool> admission(counts.size(),false);
+     if(!capacity)return admission;
+@@ -725,7 +933,7 @@ struct NativeCache {
+   }
+ };
+ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string& p,
+-                    const B* split,B* routed,int rows,int chunk,bool native_fp4,bool prefetch,int batch_size,int layer,NativeCache* cache,S s){
++                    const B* split,B* routed,int rows,int chunk,bool native_fp4,bool prefetch,int batch_size,int layer,NativeCache* cache,const ForwardOptions& opts,S s){
+   const int e=a.experts_per_head, heads=a.expert_heads,d=a.expert_input_width(),
+     fdim=a.expert_width,total=a.expert_count(),mid=a.split_width,k=a.top_k;
+   const ExpertBank gu(ws,p+"W_gate_up",total,2*fdim,d);
+@@ -738,7 +946,22 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
+     throw std::runtime_error("magi2 --native-fp4 requires Blackwell and packed NVFP4 expert banks");
+   if(batch_size<1||batch_size>32||(batch_size>1&&!native_fp4))
+     throw std::runtime_error("magi2 grouped experts requires native FP4 and group size 1..32");
++  if(opts.roofline_streaming){
++    if(!native_fp4||!cache)throw std::runtime_error("magi2 roofline streaming requires native FP4 and a request cache");
++    cache->plan_streaming(batch_size,chunk,d,fdim,rows,k,e,total,a.moe_layers.size(),
++                          opts.assumed_pcie_gbps,opts.assumed_fp4_tflops);
++    batch_size=cache->planned_group;prefetch=cache->planned_prefetch;
++  }
+   const auto gu_elems=size(2*fdim,d),dw_elems=size(d,fdim),max_elems=std::max(gu_elems,dw_elems);
++  bool fused=opts.fused_expert_io&&batch_size>1;
++  if(fused){
++    std::size_t free{},total{};CUDA_CHECK(cudaMemGetInfo(&free,&total));
++    const auto bytes=product(product(size(rows,k),d),sizeof(B));
++    if(free<=opts.cache_reserve_bytes||bytes>free-opts.cache_reserve_bytes)fused=false;
++  }
++  Device<B> pair_output(fused?product(size(rows,k),d):0);
++  Device<ExpertRows> row_jobs(fused?batch_size:0);
++  std::vector<std::unique_ptr<std::vector<ExpertRows>>> pending_rows;
+   Device<B> head(size(rows,d)),
+             inputs(product(size(chunk,d),batch_size)),tmp(product(size(chunk,2*fdim),batch_size)),
+             activated(product(size(chunk,fdim),batch_size)),outputs(product(size(chunk,d),batch_size));
+@@ -768,7 +991,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
+   Device<std::int32_t> job_offsets(batch_size>1?batch_size+1:0);
+   S copy_stream=nullptr;
+   PinnedUploader* uploader=nullptr;
+-  if(prefetch){
++  if(prefetch||opts.roofline_streaming){
+     if(!cache)throw std::runtime_error("magi2 prefetch requires request context");
+     cache->ensure_uploader();
+     copy_stream=cache->copy_stream.get();uploader=cache->uploader.get();
+@@ -778,9 +1001,16 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
+       linear::nvfp4::coded_bytes(linear::Input::plain,chunk,fdim)):0;
+   const auto act_stride=(act_per_expert+255)&~std::size_t(255);
+   Device<std::uint8_t> act_codes(product(act_stride,batch_size));
++  if(batch_size>1){
++    if(!cache)throw std::runtime_error("magi2 batch streaming requires request context");
++    if(!cache->batch_io||cache->batch_io->max_jobs<2*batch_size)
++      cache->batch_io=std::make_unique<BatchIo>(batch_size,d,fdim);
++  }
+   auto guard=tela::ScopeGuard([&]{
+-    if(prefetch){uploader->drain();gpu::drain_teardown(copy_stream);}
++    if(uploader)uploader->drain();
++    if(prefetch)gpu::drain_teardown(copy_stream);
+     gpu::drain_teardown(s);
++    if(cache&&cache->batch_io)cache->batch_io->pending.clear();
+   });
+   // Keep route assignments and scores on device, with one small host
+   // transfer of all head/expert counts per layer for streamed weights.
+@@ -821,6 +1051,8 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
+         std::vector<ExpertSlot*> batch(count);
+         S target=prefetch?copy_stream:s;
+         std::size_t max_count=0;
++        std::vector<std::pair<std::size_t,ExpertSlot*>> fresh_bank;
++        fresh_bank.reserve(count);
+         for(int j=0;j<count;++j){
+           const int expert=active[base+j];const auto bank=std::size_t(h)*e+expert;
+           bool fresh=false;
+@@ -833,18 +1065,28 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
+             fresh=true;
+           }
+           batch[j]=slot;
+-          if(fresh){
+-            gu.get_native(bank,slot->native_gu,packed,target,uploader);
+-            dw.get_native(bank,slot->native_dw,packed,target,uploader);
+-            slot->ready.record(target);
+-          }
+-          if(prefetch)slot->ready.wait_on(s);
++          if(fresh)fresh_bank.push_back({bank,slot});
+           max_count=std::max(max_count,offsets[expert+1]-offsets[expert]);
+         }
++        const auto bytes=cache->batch_io->load(gu,dw,fresh_bank,target,uploader);
++        cache->dma_bytes+=bytes;if(bytes)++cache->dma_batches;
++        for(const auto& [bank,slot]:fresh_bank){(void)bank;slot->ready.record(target);}
++        if(prefetch)for(auto* slot:batch)slot->ready.wait_on(s);
+         // All jobs in a round run in one up and one down CTA schedule.
+         // Each expert retains independent scale and input quantization.
+         for(std::size_t done=0;done<max_count;done+=chunk){
+           std::vector<int> ns(count,0);
++          if(fused){
++            auto desc=std::make_unique<std::vector<ExpertRows>>(batch_size);
++            for(int j=0;j<count;++j){
++              const int expert=active[base+j];const auto first=offsets[expert]+done,end=offsets[expert+1];
++              const int n=first<end?int(std::min<std::size_t>(chunk,end-first)):0;
++              (*desc)[j]={first,n};
++            }
++            pending_rows.push_back(std::move(desc));row_jobs.copy(pending_rows.back()->data(),s);
++            batch_gather_experts<<<dim3(grids(size(chunk,d)),count),k_threads,0,s>>>(head.get(),
++                  route.pair_token,row_jobs.get(),inputs.get(),chunk,d);launch_check();
++          }
+           auto launch=[&](bool down){
+             auto desc=std::make_unique<Schedule>();
+             desc->jobs.resize(batch_size);
+@@ -859,7 +1101,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
+               const int kcols=down?fdim:d,ncols=down?d:2*fdim;
+               B* x=down?activated.get()+size(j*chunk,fdim):inputs.get()+size(j*chunk,d);
+               B* y=down?outputs.get()+size(j*chunk,d):tmp.get()+size(j*chunk,2*fdim);
+-              if(!down){
++              if(!down&&!fused){
+                 const auto elements=size(n,d);
+                 gather_expert<<<grids(elements),k_threads,0,s>>>(head.get(),route.pair_token+begin,x,d,elements);launch_check();
+               }
+@@ -878,10 +1120,16 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
+             linear::nvfp4::grouped_multiply(job_device.get(),job_offsets.get(),jobs,tiles,s);
+           };
+           launch(false);
+-          for(int j=0;j<count;++j)if(ns[j])swiglu(tmp.get()+size(j*chunk,2*fdim),
++          if(fused){
++            batch_swiglu7<<<dim3(grids(size(chunk,fdim)),count),k_threads,0,s>>>(tmp.get(),activated.get(),
++                         row_jobs.get(),chunk,fdim);launch_check();
++          }else for(int j=0;j<count;++j)if(ns[j])swiglu(tmp.get()+size(j*chunk,2*fdim),
+                      activated.get()+size(j*chunk,fdim),ns[j],fdim,s);
+           launch(true);
+-          for(int j=0;j<count;++j)if(ns[j]){
++          if(fused){
++            batch_scatter_pairs<<<dim3(grids(size(chunk,d)),count),k_threads,0,s>>>(outputs.get(),
++                 route.pair_dst,row_jobs.get(),pair_output.get(),chunk,d);launch_check();
++          }else for(int j=0;j<count;++j)if(ns[j]){
+             const auto begin=offsets[active[base+j]]+done;const auto n_d=size(ns[j],d);
+             scatter_expert<<<grids(n_d),k_threads,0,s>>>(acc.get(),outputs.get()+size(j*chunk,d),
+                     route.pair_token+begin,route.pair_dst+begin,prob.get()+h*pairs,d,n_d);launch_check();
+@@ -889,7 +1137,9 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
+         }
+         if(prefetch)for(auto* slot:batch)slot->consumed.record(s);
+       }
+-      store_head<<<grids(acc.n),k_threads,0,s>>>(acc.get(),routed,mid,d,h,acc.n);launch_check();
++      if(fused)combine_pair_outputs<<<grids(acc.n),k_threads,0,s>>>(pair_output.get(),prob.get()+h*pairs,routed,mid,d,h,k,acc.n);
++      else store_head<<<grids(acc.n),k_threads,0,s>>>(acc.get(),routed,mid,d,h,acc.n);
++      launch_check();
+       continue;
+     }
+     std::vector<ExpertSlot*> plan(active.size(),nullptr);
+@@ -908,6 +1158,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
+         slot_used[ix]=true;
+       }
+       auto& slot=*plan[i];
++      if(cache){cache->dma_bytes+=(native_fp4?((gu_elems+dw_elems)*9/16):(gu.quantized()?gu_elems*9/16:gu_elems*2)+(dw.quantized()?dw_elems*9/16:dw_elems*2));++cache->dma_batches;}
+       if(native_fp4){gu.get_native(bank,slot.native_gu,packed,target,uploader);
+                      dw.get_native(bank,slot.native_dw,packed,target,uploader);}
+       else {gu.get(bank,slot.wi,packed,target,uploader);dw.get(bank,slot.wo,packed,target,uploader);}
+@@ -940,7 +1191,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
+   }
+ }
+ void moe_layer(const ArchConfig& a,const Safetensors& ws,const std::string& p,const Groups& g,
+-               const B* h,B* y,int chunk,int expert_chunk,bool native_fp4,bool native_dense,bool prefetch,int group_size,int layer,NativeCache* cache,S s){
++               const B* h,B* y,int chunk,int expert_chunk,bool native_fp4,bool native_dense,bool prefetch,int group_size,int layer,NativeCache* cache,const ForwardOptions& opts,S s){
+   const int c=a.hidden,mid=a.split_width,rows=g.rows;
+   Device<B> x(size(rows,c));
+   // Unlike the ordinary layer norm, MoE always has separate per-modality weights.
+@@ -948,7 +1199,7 @@ void moe_layer(const ArchConfig& a,const Safetensors& ws,const std::string& p,co
+   {
+     Device<B> split(size(rows,mid)),routed(size(rows,mid));
+     group_linear(ws,p+"split_linear.weight",g,1,x.get(),split.get(),c,mid,s,native_dense,chunk);
+-    routed_experts(a,ws,p+"moe_mlp.",split.get(),routed.get(),rows,expert_chunk,native_fp4,prefetch,group_size,layer,cache,s);
++    routed_experts(a,ws,p+"moe_mlp.",split.get(),routed.get(),rows,expert_chunk,native_fp4,prefetch,group_size,layer,cache,opts,s);
+     group_linear(ws,p+"merge_linear.weight",g,1,routed.get(),y,mid,c,s,native_dense,chunk);
+   }
+   Device<B> shared(size(rows,c)),specific(size(rows,c));
+@@ -1046,7 +1297,7 @@ static void forward_impl(const ArchConfig& a,const Safetensors& ws,const Forward
+      !in.latents || !in.coords || !in.time_features || !output || opts.row_chunk<=0 || opts.expert_chunk<=0)
+     throw std::runtime_error("magi2 forward: invalid or unsupported input");
+   if(opts.row_chunk>8192 || opts.expert_chunk>8192)throw std::runtime_error("magi2 forward: chunk exceeds reference limit");
+-  if((opts.native_dense_fp4||opts.native_experts_fp4)&&!linear::device_has_fp4())
++  if((opts.native_dense_fp4||opts.native_experts_fp4||opts.fp4_attention)&&!linear::device_has_fp4())
+     throw std::runtime_error("magi2 native FP4 requested on unsupported device");
+   const int axes=a.multimodal_rope?4:3,bands=(a.hidden/a.attention_q)/8,pairs=axes*bands;
+   if(pairs<=0 || pairs*2>a.attention_head_dim)throw std::runtime_error("magi2 forward: unsupported RoPE width");
+@@ -1076,12 +1327,16 @@ static void forward_impl(const ArchConfig& a,const Safetensors& ws,const Forward
+     const bool routed=std::find(a.moe_layers.begin(),a.moe_layers.end(),layer)!=a.moe_layers.end();
+     const int ng=multimodal?3:1;const auto prefix="block.layers."+std::to_string(layer)+".";
+     mhc_pre(ws,prefix+"mhc_attn.",groups,ng,states.get(),h,a.hidden,opts.row_chunk,stream);
+-    attention(a,ws,prefix+"attention.",groups,ng,h.x.get(),branch.get(),perm.get(),rope.get(),pairs,in.valid,opts.row_chunk,opts.native_dense_fp4,
+-        (opts.full_attention_every>0&&layer%opts.full_attention_every==0)?nullptr:tiles,stream);
++    const bool dense_layer=opts.full_attention_every>0&&layer%opts.full_attention_every==0;
++    const bool adaptive=(opts.adaptive_attention||opts.fp4_attention)&&tiles&&!dense_layer&&step>=opts.adaptive_warmup_steps&&
++       step<a.inference_steps-opts.adaptive_tail_steps&&in.valid>=opts.adaptive_min_rows;
++    attention(a,ws,prefix+"attention.",groups,ng,h.x.get(),branch.get(),perm.get(),rope.get(),pairs,
++        in.valid,opts.row_chunk,opts.native_dense_fp4,
++        dense_layer?nullptr:tiles,adaptive?&opts:nullptr,stream);
+     mhc_post(states.get(),branch.get(),h,in.rows,a.hidden,stream,
+         liteca_cache?liteca_cache->record(layer*2):LiteCaRecord{});
+     mhc_pre(ws,prefix+"mhc_mlp.",groups,ng,states.get(),h,a.hidden,opts.row_chunk,stream);
+-    if(routed)moe_layer(a,ws,prefix+"mlp.",groups,h.x.get(),branch.get(),opts.row_chunk,opts.expert_chunk,opts.native_experts_fp4,opts.native_dense_fp4,opts.prefetch_experts,opts.expert_group_size,layer,cache,stream);
++    if(routed)moe_layer(a,ws,prefix+"mlp.",groups,h.x.get(),branch.get(),opts.row_chunk,opts.expert_chunk,opts.native_experts_fp4,opts.native_dense_fp4,opts.prefetch_experts,opts.expert_group_size,layer,cache,opts,stream);
+     else dense_mlp(a,ws,prefix+"mlp.",groups,ng,h.x.get(),branch.get(),opts.row_chunk,opts.native_dense_fp4,stream);
+     mhc_post(states.get(),branch.get(),h,in.rows,a.hidden,stream,
+         liteca_cache?liteca_cache->record(layer*2+1):LiteCaRecord{});
+@@ -1094,9 +1349,10 @@ static void forward_impl(const ArchConfig& a,const Safetensors& ws,const Forward
+ void forward_streamed(const ArchConfig& a,const Safetensors& ws,const ForwardInput& in,float* output,
+                        cudaStream_t stream,const ForwardOptions& opts){
+   NativeCache cache(opts.native_experts_fp4?opts.expert_cache_bytes:0,opts.cache_reserve_bytes,a.moe_layers.size());
++  if(opts.spectral_scale)throw std::runtime_error("Spectral Tracing requires prepared AV sequence sampling");
+   if(opts.liteca)throw std::runtime_error("LiteCa requires sampling across multiple steps");
+   if(opts.start_step||opts.on_step)throw std::runtime_error("step checkpointing requires sampling");
+-  if(opts.video_window_rows)throw std::runtime_error("sparse attention requires prepared sampling counts");
++  if(opts.video_window_rows||opts.adaptive_attention||opts.fp4_attention)throw std::runtime_error("sparse attention requires prepared sampling counts");
+   forward_impl(a,ws,in,output,stream,opts,&cache,nullptr);
+ }
+ namespace {
+@@ -1124,48 +1380,164 @@ __global__ void sampling_step(float* latents,const float* velocity,int video_row
+ float shifted_time(int i,int steps,float shift){
+   const float t=1.f-float(i)/float(steps);return shift*t/(1.f+(shift-1.f)*t);
+ }
+-} // namespace
+-
+-void sample_streamed(const ArchConfig& a,const Safetensors& ws,const ForwardInput& initial,
+-                     SampleCounts counts,float* output,cudaStream_t stream,const ForwardOptions& opts){
+-  if(initial.rows<=0||initial.valid<1||initial.valid>initial.rows||
+-     initial.modality.size()!=std::size_t(initial.rows)||!initial.latents||!output||
+-     counts.video_rows<=0||counts.audio_rows<0||counts.video_rows>initial.valid||
+-     counts.audio_rows>initial.valid-counts.video_rows||counts.locked_video_rows<0||
+-     counts.locked_video_rows>counts.video_rows||a.time_channel_dim<2||a.time_channel_dim%2||
+-     a.inference_steps<=0||opts.start_step<0||opts.start_step>a.inference_steps)throw std::runtime_error("magi2 sampler: invalid prepared sequence");
+-  for(int j=0;j<counts.video_rows;++j)if(initial.modality[j]!=0)throw std::runtime_error("generated video rows must be first");
+-  for(int j=0;j<counts.audio_rows;++j)if(initial.modality[counts.video_rows+j]!=1)
+-    throw std::runtime_error("generated audio rows must follow video rows");
++// MAGI token-major video [T,H,W,64] -> planar DCT [T*C,H,W].
++__global__ void video_to_planes(const float* src,float* dst,int width,int channels,int plane,std::size_t n){
++  for(std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=std::size_t(gridDim.x)*blockDim.x){
++    const auto slice=i/plane,pix=i%plane;
++    dst[i]=src[((slice/channels)*plane+pix)*width+slice%channels];
++  }
++}
++__global__ void planes_to_video(const float* src,float* dst,int width,int channels,int plane,
++                     int locked,float locked_scale,bool write_locked,std::size_t n){
++  for(std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=std::size_t(gridDim.x)*blockDim.x){
++    const auto r=i/width,c=i%width;
++    if(r<locked&&!write_locked)continue;
++    dst[i]=c<std::size_t(channels)?src[((r/plane)*channels+c)*plane+r%plane]*(r<locked?locked_scale:1.f):0.f;
++  }
++}
++__global__ void spectral_coarse_coords(const float* full,float* coarse,int full_h,int full_w,int h,int w,int dims,
++                                        int first,int rows){
++  for(int r=int(blockIdx.x)*blockDim.x+threadIdx.x;r<rows;r+=gridDim.x*blockDim.x){
++    const int fr=r/(h*w),y=(r/w)%h,x=r%w;
++    const float* src=full+std::size_t(fr)*full_h*full_w*dims;
++    float* out=coarse+std::size_t(r)*dims;
++    for(int j=0;j<dims;++j)out[j]=src[j];
++    out[first+1]=float(y);out[first+2]=float(x);
++    out[first+4]=float(h);out[first+5]=float(w);
++    // Preserve full-grid reference dimensions => RoPE maps coarse spatial
++    // positions across the same scene extents, not a cropped field of view.
++  }
++}
++void sample_range(const ArchConfig& a,const Safetensors& ws,const ForwardInput& initial,SampleCounts counts,
++                 float* output,S stream,const ForwardOptions& opts,NativeCache& cache,int begin,int end,
++                 float first_video_time,bool allow_liteca,bool checkpoints){
+   const int width=std::max(a.video_channels,a.audio_channels);
+   const auto n=size(initial.rows,width);
+-  if(output!=initial.latents)CUDA_CHECK(cudaMemcpyAsync(output,initial.latents,n*sizeof(float),cudaMemcpyDeviceToDevice,stream));
+   Device<float> vel(n),time(size(initial.rows,a.time_channel_dim));
+   ForwardInput current=initial;current.latents=output;current.time_features=time.get();
+-  ForwardOptions per_layer=opts;per_layer.verbose=false;
+-  NativeCache cache(opts.native_experts_fp4?opts.expert_cache_bytes:0,opts.cache_reserve_bytes,a.moe_layers.size());
++  ForwardOptions per_layer=opts;per_layer.verbose=false;per_layer.start_step=begin;
++  if(!allow_liteca)per_layer.liteca=false;
+   AttentionTiles tiles(initial.valid,counts.video_rows,counts.locked_video_rows,
+       opts.video_window_rows,opts.video_global_stride_tiles,stream);
+-  MagiLiteCa lc(a,initial.rows,counts,opts);
+-  for(int i=opts.start_step;i<a.inference_steps;++i){
+-    float tv=shifted_time(i,a.inference_steps,a.video_shift);
+-    float ta=shifted_time(i,a.inference_steps,a.audio_shift);
++  MagiLiteCa lc(a,initial.rows,counts,per_layer);
++  for(int i=begin;i<end;++i){
++    const float tv=i==begin&&first_video_time>=0.f?first_video_time:shifted_time(i,a.inference_steps,a.video_shift);
++    const float ta=shifted_time(i,a.inference_steps,a.audio_shift);
+     sampling_times<<<grids(time.n),k_threads,0,stream>>>(time.get(),initial.valid,
+       a.time_channel_dim,counts.video_rows,counts.audio_rows,counts.locked_video_rows,tv,ta,time.n);launch_check();
+-    forward_impl(a,ws,current,vel.get(),stream,per_layer,&cache,opts.video_window_rows?&tiles:nullptr,opts.liteca?&lc:nullptr,i);
++    forward_impl(a,ws,current,vel.get(),stream,per_layer,&cache,
++      (opts.video_window_rows||opts.adaptive_attention||opts.fp4_attention)?&tiles:nullptr,per_layer.liteca?&lc:nullptr,i);
+     const auto update=size(counts.video_rows+counts.audio_rows,width);
+     const float dv=tv-shifted_time(i+1,a.inference_steps,a.video_shift);
+     const float da=ta-shifted_time(i+1,a.inference_steps,a.audio_shift);
+     sampling_step<<<grids(update),k_threads,0,stream>>>(output,vel.get(),counts.video_rows,
+         counts.audio_rows,counts.locked_video_rows,width,a.video_channels,a.audio_channels,dv,da,update);launch_check();
+     CUDA_CHECK(cudaStreamSynchronize(stream));
+-    if(opts.on_step)opts.on_step(i+1,output,n,stream);
++    if(checkpoints&&opts.on_step)opts.on_step(i+1,output,n,stream);
+     if(opts.verbose){
+-      std::fprintf(stderr,"magi2 sampler step %d/%d complete\n",i+1,a.inference_steps);
++      std::fprintf(stderr,"magi2 sampler step %d/%d complete (%d rows)\n",i+1,a.inference_steps,initial.rows);
+       if(cache.capacity)std::fprintf(stderr,"magi2 persistent NVFP4 expert cache: %.3f GiB, %zu banks, hits=%llu misses=%llu\n",
+          double(cache.used)/(1ull<<30),cache.entries.size(),(unsigned long long)cache.hits,(unsigned long long)cache.misses);
++      std::fprintf(stderr,"magi2 packed DMA logical source %.2f GiB, %llu batch submissions (cumulative)\n",
++         double(cache.dma_bytes)/(1ull<<30),(unsigned long long)cache.dma_batches);
++    }
++  }
++  if(per_layer.liteca)std::fprintf(stderr,"magi2 LiteCa: %d forecast steps skipped (of %d in fixed layout)\n",lc.skips_run,end-begin);
++}
++
++void spectral_coarse_run(const ArchConfig& a,const Safetensors& ws,const ForwardInput& initial,SampleCounts counts,
++                         float* full,S stream,const ForwardOptions& opts,NativeCache& cache,int h,int w){
++  const int T=opts.grid_t,H=opts.grid_h,W=opts.grid_w,fp=H*W,cp=h*w,vc=a.video_channels;
++  const int width=std::max(a.video_channels,a.audio_channels),dims=a.multimodal_rope?10:9;
++  const int cv=T*cp,tail=initial.rows-counts.video_rows,coarse_rows=cv+tail;
++  const int coarse_valid=initial.valid-counts.video_rows+cv;
++  const int cl=counts.locked_video_rows?cp:0;
++  const int slices=T*vc;
++  const auto full_elems=size(slices,fp),coarse_elems=size(slices,cp);
++  Device<float> full_planes(full_elems),eps(full_elems),coarse_planes(coarse_elems),lifted(full_elems);
++  Device<std::uint8_t> scratch(spectral::kernels::scratch_bytes(slices,H,W));
++  video_to_planes<<<grids(full_elems),k_threads,0,stream>>>(full,full_planes.get(),width,vc,fp,full_elems);launch_check();
++  spectral::kernels::init_coarse(full_planes.get(),eps.get(),coarse_planes.get(),scratch.get(),slices,H,W,h,w,stream);
++  Device<float> x(size(coarse_rows,width)),coords(size(coarse_rows,dims));
++  const float locked_scale=std::sqrt(float(cp)/fp);
++  planes_to_video<<<grids(size(cv,width)),k_threads,0,stream>>>(coarse_planes.get(),x.get(),width,vc,cp,cl,
++      locked_scale,true,size(cv,width));launch_check();
++  spectral_coarse_coords<<<grids(cv),k_threads,0,stream>>>(initial.coords,coords.get(),H,W,h,w,dims,
++      a.multimodal_rope?1:0,cv);launch_check();
++  if(tail){
++    CUDA_CHECK(cudaMemcpyAsync(x.get()+size(cv,width),full+size(counts.video_rows,width),
++             size(tail,width)*sizeof(float),cudaMemcpyDeviceToDevice,stream));
++    CUDA_CHECK(cudaMemcpyAsync(coords.get()+size(cv,dims),initial.coords+size(counts.video_rows,dims),
++             size(tail,dims)*sizeof(float),cudaMemcpyDeviceToDevice,stream));
++  }
++  std::vector<std::uint8_t> mods(cv,0);
++  mods.insert(mods.end(),initial.modality.begin()+counts.video_rows,initial.modality.end());
++  ForwardInput coarse{coarse_rows,coarse_valid,x.get(),initial.text,coords.get(),nullptr,mods};
++  std::fprintf(stderr,"magi2 spectral: %dx%d -> %dx%d coarse %d steps (%d -> %d sequence rows)\n",
++               H,W,h,w,opts.spectral_switch_step,initial.rows,coarse_rows);
++  sample_range(a,ws,coarse,{cv,counts.audio_rows,cl},x.get(),stream,opts,cache,0,opts.spectral_switch_step,-1.f,false,false);
++  // Lift the live coarse video at t_transition using the original full noise
++  // spectrum. Audio is copied verbatim from the coarse denoise trajectory.
++  video_to_planes<<<grids(coarse_elems),k_threads,0,stream>>>(x.get(),coarse_planes.get(),width,vc,cp,coarse_elems);launch_check();
++  const float t=shifted_time(opts.spectral_switch_step,a.inference_steps,a.video_shift);
++  const float kap=float(spectral::kappa(t,spectral::effective_ratio(h,w,H,W)));
++  spectral::kernels::expand_and_align(coarse_planes.get(),eps.get(),lifted.get(),scratch.get(),slices,H,W,h,w,H,W,t,kap,stream);
++  // Never overwrite the original clean first frame in the full buffer.
++  planes_to_video<<<grids(size(counts.video_rows,width)),k_threads,0,stream>>>(lifted.get(),full,width,vc,fp,
++      counts.locked_video_rows,1.f,false,size(counts.video_rows,width));launch_check();
++  if(tail)CUDA_CHECK(cudaMemcpyAsync(full+size(counts.video_rows,width),x.get()+size(cv,width),
++        size(tail,width)*sizeof(float),cudaMemcpyDeviceToDevice,stream));
++  CUDA_CHECK(cudaStreamSynchronize(stream));
++  cache.reset_sequence(); // only geometry/text/rope state, NOT packed expert cache
++  if(opts.on_step)opts.on_step(opts.spectral_switch_step,full,size(initial.rows,width),stream);
++}
++} // namespace
++
++void sample_streamed(const ArchConfig& a,const Safetensors& ws,const ForwardInput& initial,
++                     SampleCounts counts,float* output,cudaStream_t stream,const ForwardOptions& opts){
++  if(initial.rows<=0||initial.valid<1||initial.valid>initial.rows||
++     initial.modality.size()!=std::size_t(initial.rows)||!initial.latents||!output||
++     counts.video_rows<=0||counts.audio_rows<0||counts.video_rows>initial.valid||
++     counts.audio_rows>initial.valid-counts.video_rows||counts.locked_video_rows<0||
++     counts.locked_video_rows>counts.video_rows||a.time_channel_dim<2||a.time_channel_dim%2||
++     a.inference_steps<=0||opts.start_step<0||opts.start_step>a.inference_steps)throw std::runtime_error("magi2 sampler: invalid prepared sequence");
++  if((opts.adaptive_attention||opts.fp4_attention)&&(opts.video_window_rows||(opts.adaptive_attention&&opts.fp4_attention)||!std::isfinite(opts.adaptive_tau)||opts.adaptive_tau<0.f||
++        opts.adaptive_tau>4.f||opts.adaptive_local_tiles<0||opts.adaptive_warmup_steps<0||
++        opts.adaptive_tail_steps<1||opts.adaptive_min_rows<64))
++    throw std::runtime_error("invalid adaptive attention options or conflicting fixed/local sparse schedule");
++  for(int j=0;j<counts.video_rows;++j)if(initial.modality[j]!=0)throw std::runtime_error("generated video rows must be first");
++  for(int j=0;j<counts.audio_rows;++j)if(initial.modality[counts.video_rows+j]!=1)
++    throw std::runtime_error("generated audio rows must follow video rows");
++  const int width=std::max(a.video_channels,a.audio_channels);
++  const auto n=size(initial.rows,width);
++  if(output!=initial.latents)CUDA_CHECK(cudaMemcpyAsync(output,initial.latents,n*sizeof(float),cudaMemcpyDeviceToDevice,stream));
++  NativeCache cache(opts.native_experts_fp4?opts.expert_cache_bytes:0,opts.cache_reserve_bytes,a.moe_layers.size());
++  int start=opts.start_step;float aligned=-1.f;
++  if(opts.spectral_scale!=0.f){
++    if(!std::isfinite(opts.spectral_scale)||opts.spectral_scale<0.35f||opts.spectral_scale>=1.f||
++       opts.spectral_switch_step<1||opts.spectral_switch_step>a.inference_steps-2||
++       opts.grid_t<1||opts.grid_h<2||opts.grid_w<2||
++       opts.grid_h>spectral::kernels::k_max_spectral_dim||opts.grid_w>spectral::kernels::k_max_spectral_dim||
++       std::int64_t(opts.grid_t)*opts.grid_h*opts.grid_w!=counts.video_rows||
++       std::int64_t(opts.grid_t)*a.video_channels>spectral::kernels::k_max_spectral_slices||
++       (counts.locked_video_rows!=0&&counts.locked_video_rows!=opts.grid_h*opts.grid_w))
++      throw std::runtime_error("magi2 spectral requires valid full T,H,W, scale .35..1, >=2 final full steps, and optional one locked frame");
++    const int H=opts.grid_h,W=opts.grid_w;
++    const auto hw=spectral::size_for_side(int(std::lround(opts.spectral_scale*std::min(H,W))),H,W,1);
++    if(hw.first<2||hw.second<2)throw std::runtime_error("magi2 spectral coarse dimensions below 2");
++    if(hw.first==H&&hw.second==W)throw std::runtime_error("magi2 spectral schedule gives no coarse size");
++    if(start>0&&start<opts.spectral_switch_step)
++      throw std::runtime_error("magi2 spectral cannot resume from coarse checkpoint; restart from full initial noise");
++    if(start==0){
++      spectral_coarse_run(a,ws,initial,counts,output,stream,opts,cache,hw.first,hw.second);
++      start=opts.spectral_switch_step;
++    }
++    if(start==opts.spectral_switch_step){
++      const float t=shifted_time(start,a.inference_steps,a.video_shift);
++      aligned=float(spectral::align_timestep(t,spectral::effective_ratio(hw.first,hw.second,H,W)));
++      std::fprintf(stderr,"magi2 spectral: full layout, video timestep %.5f -> %.5f, audio clock unchanged\n",t,aligned);
+     }
+   }
+-  if(opts.liteca)std::fprintf(stderr,"magi2 LiteCa: %d forecast steps skipped (of %d steps since restart)\n",lc.skips_run,a.inference_steps-opts.start_step);
++  sample_range(a,ws,initial,counts,output,stream,opts,cache,start,a.inference_steps,aligned,true,true);
+ }
+ } // namespace tela::models::magi2
+diff --git a/native/src/models/magi2/forward.h b/native/src/models/magi2/forward.h
+index 7314977..8691934 100644
+--- a/native/src/models/magi2/forward.h
++++ b/native/src/models/magi2/forward.h
+@@ -36,6 +36,18 @@ struct ForwardOptions {
+ 
+   // Approximate local video attention, zero = full. Only for the prepared
+   // sampler (video prefix and locked first frame supplied by SampleCounts).
++  // Fixed two-stage Tela Spectral Tracing. Native DCT crop/lift of generated
++  // video only; retain audio/text/reference latents and the original grid at end.
++  float spectral_scale=0.f;
++  int spectral_switch_step=4;
++  int grid_t=0,grid_h=0,grid_w=0;
++  bool fp4_attention=false; // native Tela NVFP4 GQA for generated video queries
++  bool adaptive_attention=false; // Sol-style online centroid routing + pooled tail
++  float adaptive_tau=1.f;
++  int adaptive_local_tiles=1;
++  int adaptive_warmup_steps=2;
++  int adaptive_tail_steps=2;
++  int adaptive_min_rows=8192;
+   int video_window_rows=0;
+   int video_global_stride_tiles=0; // optional periodic global video anchors
+   int full_attention_every=4; // keep every Nth transformer layer full
+@@ -51,6 +63,10 @@ struct ForwardOptions {
+   std::uint64_t liteca_cache_bytes=std::uint64_t(24)<<30;
+   bool native_dense_fp4=false; // aligned packed dense matrices, Blackwell only
+   bool native_experts_fp4=false; // explicit experimental opt-in, Blackwell only
++  bool fused_expert_io=false; // one group gather/SwiGLU/scatter + deterministic pair combine
++  bool roofline_streaming=false; // group-aware Tela ring planner + coalesced packed IO
++  double assumed_pcie_gbps=32.0; // user-supplied effective transfer estimate, not a measured rate
++  double assumed_fp4_tflops=120.0; // effective expert compute estimate, not hardware peak
+   bool prefetch_experts=false; // explicit experimental opt-in, two device slots
+   std::uint64_t expert_cache_bytes=0; // opt-in persistent packed FP4 expert cache, stable admission
+   std::uint64_t cache_reserve_bytes=std::uint64_t(32)<<30; // free VRAM headroom for other allocations
+diff --git a/native/tools/magi2/ADVANCED.md b/native/tools/magi2/ADVANCED.md
+new file mode 100644
+index 0000000..53616ac
+--- /dev/null
++++ b/native/tools/magi2/ADVANCED.md
+@@ -0,0 +1,176 @@
++# MAGI-2 on Tela — advanced acceleration options
++
++This is the unified *experimental source* release on top of the native
++40-layer MAGI-2 and LiteCa implementation. It adds four complementary
++acceleration directions and a launch-reduction path. No build, CUDA runtime,
++generation, quality, VRAM or timing tests were executed, as requested.
++Everything that changes model arithmetic is opt-in; existing full/BF16
++attention and no-Spectral paths remain available. Do not claim achieved
++single-card compatibility or end-to-end speed from this source alone.
++
++## 1. Sol-style content-adaptive sparse attention
++
++Add `--sol-attn`. This is our native adaptation in Tela FlashAttention, not
++the NVIDIA Sol-Attn backend binary. It follows the same principle of
++query-dependent threshold routing with a pooled correction for omitted keys.
++
++- Compute K and V centroids of each 64-token block once for each of the
++  **8 KV heads**, while retaining the 64 original query heads.
++- Each native Flash CTA computes its own Q-block centroid, scans scores against
++  K-block centroids, and selects keys with score at least mean + tau * std
++  among eligible video blocks. No global quadratic proxy/routing tensor.
++- Keep local neighboring blocks exact. Locked first-frame, text, Audio and
++  reference tokens are exact in both query and key directions. Mixed blocks
++  remain exact. Dense warmup/tail steps and periodic dense layers are retained.
++- Selected blocks retain original token-level online softmax. Omitted keys
++  contribute a centroid key/value plus log(block token count) to the **same**
++  softmax; this protects long-tail mass rather than simply dropping all tokens.
++  The model's learned zero-value per-head sink remains in the denominator.
++- Shared-memory use scales linearly with number of key blocks, not quadratically.
++  If the selector doesn't fit device shared memory, use dense FlashAttention.
++
++Parameters: `--adaptive-tau 1`, `--adaptive-local-tiles 1`,
++`--adaptive-warmup 2`, `--adaptive-tail 2`, `--adaptive-min-rows 8192`,
++`--full-attention-every 4`. A higher tau usually selects fewer exact blocks.
++Routing is a two-pass/centroid approximation inside our CTA, not the published
++fused GPU kernel with its exact performance and scheduling. vLLM's measured
++Sol-Attn speedups are not measurements of this implementation.
++
++## 2. Native Blackwell FP4 GQA attention (SageAttention3-style alternative)
++
++Add `--fp4-attn`. Reuse Tela's existing SM120 m16n8k64 FP4 QK and FP4 PV
++kernel, not a simulated BF16 dequantization. Only eight native quantized KV
++head banks are prepared, with native mapping from 64 Q to 8 KV. The quantized
++attention kernel shares each K/V head across its eight query heads rather
++than physically expanding BF16 K/V. K-centering and V-centering, per-block
++micro-scaled FP4 and native Hadamard rotation use Tela's existing kernel.
++
++MAGI-2 adds learned zero-value sinks to attention. Centered K shifts the
++logits by Q dot mean(K) / sqrt(D); we compute the corresponding adjusted sink
++for each query and account for Tela's internal base-2 probability scale when
++recovering the kernel's LSE. Apply sink mass to the BF16-rounded value output.
++Locked first frame, audio, text, and reference **queries** still run dense
++BF16 FlashAttention. Their keys can be quantized for generated video queries,
++so this is not an exact-attention guarantee on every interaction. Like Sol,
++the initial/final denoising steps and periodic anchor layers remain full BF16.
++
++Use only one of `--sol-attn`, `--fp4-attn`, or the existing
++`--video-window-rows` approximate path for this revision. Do not combine the
++two different attention kernels or claim H3-native FP4 parity for MAGI-2.
++
++## 3. Spectral Tracing / SPEED coarse-to-fine
++
++Add `--spectral 0.65 --spectral-switch-step 4` to the normal bridge command.
++This is a **fixed two-stage** adaptation of Tela's native DCT spectral kernel.
++No new learned weights and no image-space resize of completed frames.
++
++- Crop the orthonormal DCT of the full Gaussian video noise to a coarse
++  spatial grid, and keep the original full DCT spectrum for lifting.
++- Early Transformer calls actually run on fewer video tokens. Rebuild the
++  generated-video RoPE coordinate grid with original scene extents while
++  retaining the exact audio/text/reference suffix, their positions, and
++  modality order. Audio stays on its original shifted Euler clock.
++- At the switch, expand the live coarse DCT with the original high-frequency
++  noise, using Tela `expand_and_align`, kappa and aligned video time. The
++  subsequent full-grid step uses the aligned time before resuming the normal
++  schedule. The clean I2V first frame, if used, gets a coarse amplitude-adjusted
++  spatial preview and is restored **exactly** in the full-grid latent buffer.
++- The native sampler resets shape-dependent permutation/RoPE/input caches
++  after lifting. Packed expert cache and pinned DMA ring are retained.
++  LiteCa is disabled on the coarse stage; if requested it starts a new warmup
++  on full geometry. No stale low-rank feature cache is carried across shapes.
++- The bridge supplies full T/H/W from the prepared manifest. The result is
++  always original full-grid AV latents and the normal decoder pipeline.
++
++The coarse stage has no full-grid step checkpoints. The lift saves the first
++full checkpoint; restart before lift repeats the coarse steps, resume from
++lift reuses the deterministic aligned timestep. Use a fresh job for a changed
++spectral profile. Adaptive online Nyquist/ring-stat scheduling and coarse
++reference resizing (Spectral speed) have **not** been ported.
++
++At 0.65× width and height, nominal generated-video spatial tokens are
++approximately 42% of normal during coarse steps (integer dimensions vary).
++Across four of sixteen steps, that could reduce approximately 14% of total
++generated-video token processing if everything else stays the same. Audio,
++text, reference tokens remain, and model weight traffic is not reduced
++proportionally by lowering rows. Not a measured speedup.
++
++## 4. Roofline expert streaming and batched packed DMA
++
++Use `--profile pro6000 --roofline`. The planner adapts the existing Tela
++`vram::pick_ring_plan` to groups of expert banks, not whole dense layers.
++It compares candidate microbatch sizes 2–32 (limited by `--expert-group`),
++estimates transfer and compute costs from the actual row count, model expert
++widths, and user-provided **assumed** throughput. It checks free VRAM/reserve,
++staging/activation space, ring slots and the requested resident cache cap.
++It uses one or two streaming slots, and caps a distributed per-layer hot
++expert cache. No automatic hardware benchmark or rental is performed.
++
++- `--pcie-gbps 32 --fp4-tflops 120` are example effective rates, **not measured**
++  and not advertised hardware peak figures. Replace with known effective rates.
++- Batch requests collect all missing experts' gate/up and down packed
++  code/scale slices into one Tela `PinnedUploader::upload_batch`, where
++  adjacent mmap/file spans can share a read, including Tela's existing
++  cold-file direct-I/O path where supported. One batched CUDA repack transforms
++  all loaded slices; persistent staging and uploader/job buffers are reused.
++- Weight slots are consumed by one CUDA compute stream, filled by the copy
++  stream (when two slots fit), and protected by readiness/consumption events.
++  Cached experts are never reloaded by a batch. If the ring planner selects
++  one slot, uploader operates on the compute stream without overlap.
++- Runtime logs count logical source bytes and batch submissions, not hardware
++  counters or measured bandwidth. User can compare full and accelerated runs.
++  Physical disk traffic may differ due to page cache, coalescing and alignment.
++
++This is not GPUDirect Storage from NVMe directly to VRAM. It reuses Tela's
++mmap / pinned staging / coalesced direct-read design. VRAM reserve is an
++admission guard, not an overall peak memory guarantee.
++
++## 5. Reduce expert kernel launch overhead
++
++Add `--fused-experts` with native grouped FP4. Batch gather on GPU, custom
++MAGI-2 clamped SwiGLU7, and scatter one group in three kernels rather than
++per expert. Scatter writes separate original top-k pair slots, then combines
++in deterministic top-k order on GPU (no atomic accumulation races).
++A temporary pair buffer uses extra VRAM and this path falls back to the
++old per-expert scatter when the free-memory reserve is too small.
++
++Top-k order versus ascending-expert accumulation can introduce ordinary
++floating-point rounding differences. This is not CUDA Graph capture:
++routes, cache misses and host-driven DMA schedules vary. A correct graph
++capture and slot-persistent execution requires additional work.
++
++## Example (illustrative commands, unexecuted)
++
++Starting from the command in RELEASE.md, add one optimization first:
++```text
++--roofline --fused-experts
++```
++Then independently compare each of:
++```text
++--liteca
++--spectral 0.65 --spectral-switch-step 4
++--sol-attn
++--fp4-attn
++```
++
++A research speed configuration may stack `--roofline --fused-experts
++--liteca --spectral 0.65 --sol-attn`; it stacks several approximations and
++**has no verified output quality or speed**. Do not use H3 numbers to claim
++MAGI-2 throughput. If trying FP4 attention, use it in place of Sol, not both.
++
++## Not ported here
++
++Full QEffect/CUDA Graph, DnA reference-token reuse, native Qwen3.5/EAR/Turbo,
++full HSVDQuant / Plato Keys re-calibration, and learned/distilled step
++reduction remain distinct research tasks. TeaCache/TaylorSeer are alternative
++forecast strategies, not automatically safe to stack with LiteCa. The
++layer-specific precision, sparse routing, spectral and step-cache options in
++this fork all need actual GPU/AV quality validation before release.
++
++Primary references: [Tela](https://github.com/sfumato-ai/tela),
++[Sol-Attn](https://nvlabs.github.io/Sana/Sol-Attn/),
++[vLLM MAGI-2 day-zero report](https://vllm.ai/blog/2026-12-29-magi2-day0),
++[LiteCa](https://arxiv.org/abs/2612.06318). All external measurements are from
++their own models/configurations. In particular vLLM's 4.89x Sol-Attn is a
++synthetic **single-GPU attention operator** result at 227k tokens; its end-to-end
++MAGI-2 comparison was eight RTX PRO 6000s, not a single card.
+diff --git a/native/tools/magi2/RELEASE.md b/native/tools/magi2/RELEASE.md
+index 47f5e08..5ba12c5 100644
+--- a/native/tools/magi2/RELEASE.md
++++ b/native/tools/magi2/RELEASE.md
+@@ -27,6 +27,7 @@ native Qwen3.5, EAR, Turbo, or native ComfyUI/server routes.
+ | Residency | Per-layer bounded hot-expert cache; no eviction during one request; reserve checked against available VRAM |
+ | Attention | Full by default; optional protected local video CSR key tiles, periodic full layers; not Sol-Attn |
+ | LiteCa step cache | Optional MAGI-2 mHC-aware online low rank basis, two anchor histories, shifted video/audio forecasts, output-space TTC and independent error guards; see LITECA.md |
++| Advanced optional paths | Sol-style centroid sparse attention, native FP4 GQA, fixed spectral DCT lift, Roofline group planning + coalesced DMA, grouped IO fusion; see ADVANCED.md |
+ | Constant computation | Shared sequence permutation/RoPE and pre-adapter text embedding across steps, no stale transformer-state reuse |
+ | Sampler | Native separate video/audio shifts, locked first frame and fixed references; completed-step latent checkpoints |
+ | IO | Prompt and references via upstream codec-only processes; optional Tela native Wan encode/decode; output MP4 |
+@@ -102,7 +103,9 @@ evaluating explicitly. Full attention is the default including in pro6000.
+ 
+ Optional `--liteca` enables the new mHC-aware low-rank timestep cache. It is
+ independent from weight residency and sparse attention; read LITECA.md
+-for exact constraints and controls. It remains disabled by default.
++for exact constraints and controls. It remains disabled by default. See ADVANCED.md for the new optional
++`--sol-attn`, `--fp4-attn`, `--spectral`, `--roofline`, and
++`--fused-experts` implementations. None is enabled implicitly.
+ 
+ If interrupted, reissue the same command with `--resume`; a different
+ output filename is allowed but all request inputs, options, and index/shard
+diff --git a/native/tools/magi2/bridge.py b/native/tools/magi2/bridge.py
+index d1a0184..fdd75dc 100755
+--- a/native/tools/magi2/bridge.py
++++ b/native/tools/magi2/bridge.py
+@@ -232,14 +232,21 @@ def run(args):
+     if min(args.video_window_rows,args.video_anchor_tiles,args.full_attention_every)<0:
+         raise ValueError("attention options must be nonnegative")
+ 
++    if args.roofline and (not args.native_fp4 or args.expert_group<2 or not 0<args.pcie_gbps<=256 or not 0<args.fp4_tflops<=10000):
++        raise ValueError("roofline requires native FP4 group >=2 and positive rate assumptions")
+     if args.liteca:
+         if not (3 <= args.liteca_warmup <= 8 and 2 <= args.liteca_refresh <= 5
+                 and 1 <= args.liteca_rank <= 3 and 0 <= args.liteca_max_skip <= 2
+                 and 0 < args.liteca_video_error <= 1 and 0 < args.liteca_audio_error <= 1
+                 and 1 <= args.liteca_cache_gib <= 96):
+             raise ValueError("invalid MAGI-2 LiteCa settings")
+-        if args.video_window_rows:
+-            print("Warning: combining two unvalidated approximations (LiteCa and sparse attention).",flush=True)
++        if args.video_window_rows or args.sol_attn or args.fp4_attn or args.spectral:
++            print("Warning: combining unvalidated cache and attention/spectral approximations.",flush=True)
++    if (args.sol_attn or args.fp4_attn) and (args.video_window_rows or (args.sol_attn and args.fp4_attn) or not 0<=args.adaptive_tau<=4 or args.adaptive_local_tiles<0
++                          or args.adaptive_warmup<0 or args.adaptive_tail<1 or args.adaptive_min_rows<64):
++        raise ValueError("invalid Sol-style attention settings; fixed local sparse and adaptive paths are exclusive")
++    if args.spectral and (not 0.35<=args.spectral<1 or args.spectral_switch_step<1):
++        raise ValueError("spectral scale must be 0.35..<1 with positive switch step")
+ 
+     checkpoint = checkpoint_identity(args.index)
+     args.index = checkpoint["path"]
+@@ -305,6 +312,16 @@ def run(args):
+     env["TELA_MAGI2_LITECA"] = "1" if args.liteca else "0"
+     for label in ["warmup","refresh","rank","max_skip","video_error","audio_error","cache_gib"]:
+         env["TELA_MAGI2_LITECA_"+label.upper()] = str(getattr(args,"liteca_"+label))
++    env["TELA_MAGI2_FP4_ATTN"] = "1" if args.fp4_attn else "0"
++    env["TELA_MAGI2_ADAPTIVE_ATTN"] = "1" if args.sol_attn else "0"
++    for label in ["tau","local_tiles","warmup","tail","min_rows"]:
++        env["TELA_MAGI2_ADAPTIVE_"+label.upper()] = str(getattr(args,"adaptive_"+label))
++    env["TELA_MAGI2_SPECTRAL_SCALE"] = str(args.spectral)
++    env["TELA_MAGI2_SPECTRAL_SWITCH"] = str(args.spectral_switch_step)
++    env["TELA_MAGI2_FUSED_EXPERT_IO"] = "1" if args.fused_experts else "0"
++    env["TELA_MAGI2_ROOFLINE"] = "1" if args.roofline else "0"
++    env["TELA_MAGI2_PCIE_GBPS"] = str(args.pcie_gbps)
++    env["TELA_MAGI2_FP4_TFLOPS"] = str(args.fp4_tflops)
+     if not args.no_step_checkpoints:
+         env["TELA_MAGI2_STEP_DIR"] = str(work/"steps")
+     else:
+@@ -326,6 +343,7 @@ def run(args):
+     elif not prepared.is_file() or not manifest.is_file():
+         raise ValueError("completed prepare marker but artifacts are missing")
+     m = json.loads(manifest.read_text())
++    for axis,value in zip(("T","H","W"),m["grid"]):env["TELA_MAGI2_GRID_"+axis]=str(value)
+     if not (work/"sampled.ok").exists():
+         with tempfile.TemporaryDirectory(prefix="sample-",dir=work) as td:
+             temp=Path(td)/"sampled.safetensors"
+@@ -403,6 +421,19 @@ def main():
+     both.add_argument("--liteca-video-error", type=float, default=0.15, help="observed video relative RMS velocity error threshold")
+     both.add_argument("--liteca-audio-error", type=float, default=0.10, help="observed audio relative RMS velocity error threshold")
+     both.add_argument("--liteca-cache-gib", type=int, default=24, help="cap for compact LiteCa device history and working buffers")
++    both.add_argument("--fp4-attn",action="store_true",help="native Blackwell NVFP4 GQA for generated queries (independent alternative to Sol-style sparse)")
++    both.add_argument("--sol-attn", action="store_true", help="experimental Sol-style online routing with pooled omitted-key mass")
++    both.add_argument("--adaptive-tau",type=float,default=1.0)
++    both.add_argument("--adaptive-local-tiles",type=int,default=1)
++    both.add_argument("--adaptive-warmup",type=int,default=2)
++    both.add_argument("--adaptive-tail",type=int,default=2)
++    both.add_argument("--adaptive-min-rows",type=int,default=8192)
++    both.add_argument("--spectral",type=float,nargs="?",const=0.65,default=0.0,help="native two-stage DCT video-only coarse-to-fine scale")
++    both.add_argument("--spectral-switch-step",type=int,default=4)
++    both.add_argument("--fused-experts",action="store_true",help="batch gather, SwiGLU, and scatter; deterministic top-k combine")
++    both.add_argument("--roofline",action="store_true",help="choose expert microbatch/ring from estimated transfer and compute rates")
++    both.add_argument("--pcie-gbps",type=float,default=32.0,help="assumed effective GB/s (not a benchmark)")
++    both.add_argument("--fp4-tflops",type=float,default=120.0,help="assumed effective expert TFLOP/s (not peak)")
+     both.add_argument("--workdir", required=True); both.add_argument("--output", required=True); both.set_defaults(fn=run)
+     args = p.parse_args()
+     if bool(args.wan_bin) != bool(args.wan_weights):

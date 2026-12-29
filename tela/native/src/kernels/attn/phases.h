@@ -35,6 +35,11 @@ struct Source {
   int queries = 0;
   bool reuse_tail = false;
   long long kv_row_stride = 0;
+  // Optional native FP4 GQA: packed KV operands allocated/prepared for
+  // kv_heads, Q and output for heads. Pre-adjusted sink logits per query
+  // row and Q head (natural logit units after subtracting key centering).
+  int kv_heads=0;
+  const float* centered_sink_logits=nullptr;
 };
 
 struct DenseOperands {

@@ -816,16 +816,15 @@ __device__ __forceinline__ void add_branches(std::uint8_t* smem_raw, const SwiGL
 }
 
 template <EpilogueKind Epilogue, bool HasBias, bool HasBranch = false>
-__global__ void __launch_bounds__(k_threads, 1) nvfp4_gemm_kernel(TELA_GRID_CONSTANT GemmArgs a) {
+__device__ __forceinline__ void run_nvfp4_gemm(const GemmArgs& a,int cta_start,int cta_stride,std::uint8_t* smem_raw) {
   constexpr bool k_dual = (Epilogue == EpilogueKind::dual_swiglu);
-  extern __shared__ std::uint8_t smem_raw[];
   SmemUnion& sm = *reinterpret_cast<SmemUnion*>(smem_raw);
 
   const int n_half = a.N >> 1;
   const int n_tiles = k_dual ? ((n_half + 127) / 128) : ((a.N + k_bn - 1) / k_bn);
   const int m_tiles = (a.M + k_bm - 1) / k_bm;
   const int total_tiles = m_tiles * n_tiles;
-  if (int(blockIdx.x) >= total_tiles) return;
+  if (cta_start >= total_tiles) return;
 
   const auto [tid, warp, lane, wm, wn, gid, t4] = int4::detail::warp_coord<2>();
   const int k_bytes = a.K >> 1;
@@ -850,9 +849,7 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4_gemm_kernel(TELA_GRID_CONS
   const int sfa_lane = sf_a_row(lane);
   const int sfb_lane = sf_b_row(lane);
 
-  kernels::pdl_wait();
-
-  for (int cta_id = int(blockIdx.x); cta_id < total_tiles; cta_id += int(gridDim.x)) {
+  for (int cta_id = cta_start; cta_id < total_tiles; cta_id += cta_stride) {
     int tile_m = 0, tile_n = 0;
     if (a.m_major) map_cta_group(cta_id, n_tiles, m_tiles, a.grp_n, tile_n, tile_m);
     else map_cta_group(cta_id, m_tiles, n_tiles, a.grp_n, tile_m, tile_n);
@@ -996,9 +993,37 @@ __global__ void __launch_bounds__(k_threads, 1) nvfp4_gemm_kernel(TELA_GRID_CONS
     add_branches<k_dual, HasBranch>(smem_raw, a.branches, a.branch_count, a.M, a.N, bm, bn, acc);
 
     store_epilogue<Epilogue, HasBias>(sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
-    if (cta_id + int(gridDim.x) < total_tiles) __syncthreads();
+    if (cta_id + cta_stride < total_tiles) __syncthreads();
   }
+}
+
+template <EpilogueKind Epilogue, bool HasBias, bool HasBranch = false>
+__global__ void __launch_bounds__(k_threads, 1) nvfp4_gemm_kernel(TELA_GRID_CONSTANT GemmArgs a) {
+  extern __shared__ std::uint8_t smem_raw[];
+  kernels::pdl_wait();
+  run_nvfp4_gemm<Epilogue,HasBias,HasBranch>(a,int(blockIdx.x),int(gridDim.x),smem_raw);
   kernels::pdl_launch_dependents();
+}
+
+// One compact CTA schedule spans multiple independently scaled expert GEMMs.
+// Reuse Tela's existing SM120 block-scaled MMA body rather than launching a
+// separate underoccupied GEMM per expert. No TMA descriptor per expert needed.
+__global__ void __launch_bounds__(k_threads,1)
+nvfp4_grouped_kernel(const GroupedJob* jobs,const std::int32_t* offsets,int count) {
+  extern __shared__ std::uint8_t smem_raw[];
+  const int tile=int(blockIdx.x);
+  int lo=0,hi=count;
+  while(lo+1<hi){const int mid=lo+(hi-lo)/2;if(offsets[mid]<=tile)lo=mid;else hi=mid;}
+  const auto& job=jobs[lo];
+  const auto& x=job.x;const auto& w=job.w;
+  GemmArgs a{
+      static_cast<const std::uint8_t*>(x.codes),reinterpret_cast<const std::uint32_t*>(x.block_scale),x.scale,
+      static_cast<const std::uint8_t*>(w.codes),reinterpret_cast<const std::uint32_t*>(w.block_scale),w.scale,
+      nullptr,nullptr,nullptr,job.y,{}, {},0,x.rows,w.rows,w.cols,
+      x.scale_stride>0?x.scale_stride:scale_row_stride(x.rows),
+      scale_row_stride(w.scale_stride>0?w.scale_stride:w.rows),0,4,false};
+  const int tile_count=offsets[lo+1]-offsets[lo];
+  run_nvfp4_gemm<EpilogueKind::plain,false,false>(a,tile-offsets[lo],tile_count,smem_raw);
 }
 
 template <EpilogueKind Epilogue, bool HasBias, bool HasBranch = false>
@@ -1519,6 +1544,13 @@ void validate_rank_pair(const Coded& x, const Weight& w, const char* fn) {
     throw std::invalid_argument(std::string(fn) + ": rank-32 weight requires matching 16-byte-aligned x.lora_t and w.lora_up");
 }
 
+}
+
+void launch_grouped_gemm_120a(const GroupedJob* jobs,const std::int32_t* offsets,
+                                int count,int total_tiles,cudaStream_t stream) {
+  kernels::configure_smem<nvfp4_grouped_kernel,true>(int(k_smem_bytes));
+  nvfp4_grouped_kernel<<<total_tiles,k_threads,k_smem_bytes,stream>>>(jobs,offsets,count);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_gemm_120a(EpilogueKind epilogue, const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,

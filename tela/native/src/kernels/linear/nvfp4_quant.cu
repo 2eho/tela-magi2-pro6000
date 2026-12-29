@@ -1161,6 +1161,19 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
   dispatch_gemm(detail::EpilogueKind::plain, x, w, y, {}, stream, path);
 }
 
+void grouped_multiply(const GroupedJob* jobs,const std::int32_t* offsets,
+                      int count,int total_tiles,cudaStream_t stream) {
+  if(count<0||total_tiles<0||((count>0||total_tiles>0)&&(!jobs||!offsets)))
+    throw std::invalid_argument("nvfp4 grouped GEMM: invalid schedule");
+  if(!count||!total_tiles)return;
+  check_sm120_device();
+#if defined(TELA_HAVE_SM120_ARCH)
+  detail::launch_grouped_gemm_120a(jobs,offsets,count,total_tiles,stream);
+#else
+  (void)stream;
+  throw std::runtime_error("nvfp4 grouped GEMM was built without SM120a support");
+#endif
+}
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream, Path path) {
   dispatch_gemm(detail::EpilogueKind::gate, x, w, nullptr, gate, stream, path);
 }

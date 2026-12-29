@@ -1,0 +1,21 @@
+PASS: biased top-k, normalization, numerical extremes, randomized grouping, inverse modality permutation, NVFP4 scale/nibble layout, invalid inputs
+MAGI-2 contract validated (index only; not inference)
+layers=40 MoE=36 heads=16 experts/head=256 total_experts/layer=4096 top_k=8 expert_input_width=512 expert_hidden=2048 route_scale=5.16
+attention_q=64 attention_kv=8 head_dim=128 residual_streams=4 steps=16
+tensors=856 shards=41 moe_banks=72 routers=36 checkpoint_bytes=965086119424
+MAGI-2 contract validated (index only; not inference)
+layers=40 MoE=36 heads=16 experts/head=256 total_experts/layer=4096 top_k=8 expert_input_width=512 expert_hidden=2048 route_scale=5.16
+attention_q=64 attention_kv=8 head_dim=128 residual_streams=4 steps=16
+tensors=1984 shards=41 moe_banks=72 routers=36 checkpoint_bytes=272247008400
+MAGI-2 contract validated (index only; not inference)
+layers=40 MoE=36 heads=16 experts/head=256 total_experts/layer=4096 top_k=8 expert_input_width=512 expert_hidden=2048 route_scale=5.16
+attention_q=64 attention_kv=8 head_dim=128 residual_streams=4 steps=16
+tensors=856 shards=41 moe_banks=72 routers=36 checkpoint_bytes=965086119424
+verified actual expert/router header: layer=2 tensors=4
+MAGI-2 contract validated (index only; not inference)
+layers=40 MoE=36 heads=16 experts/head=256 total_experts/layer=4096 top_k=8 expert_input_width=512 expert_hidden=2048 route_scale=5.16
+attention_q=64 attention_kv=8 head_dim=128 residual_streams=4 steps=16
+tensors=1984 shards=41 moe_banks=72 routers=36 checkpoint_bytes=272247008400
+verified actual expert/router header: layer=2 tensors=10
+PASS: real NVFP4 expert tile scalar parity, values=65536 nonzero=60952 max_abs_diff=0
+PASS: biased top-k, normalization, numerical extremes, randomized grouping, inverse modality permutation, NVFP4 scale/nibble layout, invalid inputs

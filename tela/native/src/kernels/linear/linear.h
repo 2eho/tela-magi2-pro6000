@@ -239,6 +239,13 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
                     cudaStream_t stream, int hadamard = 0, const __nv_bfloat16* smooth_scale = nullptr,
                     Path path = Path::base);
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, Path path = Path::base);
+// Device-resident grouped, plain NVFP4 GEMMs. Job operands must have
+// rank=hadamard=0, no bias, valid aligned pointers and matching K divisible
+// by 64; output N divisible by 8. Tile offsets are a device prefix sum of
+// ceil(M/128)*ceil(N/256), one extra element. No implicit host synchronization.
+struct GroupedJob { Coded x; Weight w; __nv_bfloat16* y; };
+void grouped_multiply(const GroupedJob* jobs,const std::int32_t* tile_offsets,
+                      int job_count,int total_tiles,cudaStream_t stream);
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream, Path path = Path::base);
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, Path path = Path::base,
                      const SwiGLUBranch* branches = nullptr, int branch_count = 0);

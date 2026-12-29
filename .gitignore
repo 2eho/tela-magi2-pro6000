@@ -1,0 +1,31 @@
+# Local credentials and configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.netrc
+.venv/
+__pycache__/
+*.py[cod]
+
+# Builds, model downloads, and local generation jobs
+build/
+build-*/
+cmake-build-*/
+CMakeUserPresets.json
+checkpoints/
+models-cache/
+magi2-job*/
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.mp4
+*.mov
+*.wav
+*.npy
+*.npz
+*.log
+*.zip
+.DS_Store

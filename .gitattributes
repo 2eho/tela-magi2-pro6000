@@ -1,0 +1,3 @@
+*.patch -text
+tela/** -text
+tela/native/third_party/** linguist-vendored

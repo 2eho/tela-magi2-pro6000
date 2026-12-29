@@ -1,0 +1,19 @@
+The MAGI model is released under the MAGI Model Community License Agreement. Copyright © 2026 SANDAI PTE. LIMITED. To the maximum extent permitted by law, the licensor shall not be liable for any claims, damages or other liability arising out of the use of this model, whether in contract, tort or otherwise.
+
+Copyright © 2026 SANDAI PTE. LIMITED. All rights reserved.
+
+This independent research project modifies Tela for MAGI-2 Base.
+The full list of additions and changes to Tela is in CHANGE_SUMMARY.txt.
+Paths in that list are relative to tela/. The unified diff is in
+tela-magi2-unified.patch. No MAGI-2 checkpoint is distributed here.
+
+Tela © 2026 ScrapeGraphAI Inc. (d/b/a Sfumato AI).
+See LICENSE for the Tela Business Source License 1.1 and
+tela/THIRD_PARTY_NOTICES.txt for the notices supplied with Tela.
+
+The MAGI Model Community License Agreement v1.0 applies to covered
+materials. See MAGI2_LICENSE.txt, including Sections III, IV, V.2, VI
+and Annex 1. The complete upstream notice and third-party attributions
+are in MAGI2_NOTICE.txt. All original licenses and notices apply.
+
+This project is independent of Sfumato AI and Sand AI.

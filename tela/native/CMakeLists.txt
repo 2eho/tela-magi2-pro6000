@@ -350,6 +350,28 @@ target_include_directories(tela_common SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_common PRIVATE TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 tela_apply_warnings(tela_common)
 
+# MAGI-2 experimental host-side contract, isolated from the render engine.
+add_library(tela_magi2_contract STATIC src/models/magi2/contract.cpp)
+target_include_directories(tela_magi2_contract PUBLIC src)
+target_include_directories(tela_magi2_contract SYSTEM PRIVATE third_party)
+tela_apply_warnings(tela_magi2_contract)
+add_executable(tela-magi2-inspect apps/magi2_inspect/main.cpp)
+target_link_libraries(tela-magi2-inspect PRIVATE tela_magi2_contract)
+tela_apply_warnings(tela-magi2-inspect)
+
+# Keep uncompiled M1 opt-in, leaving normal Tela targets unchanged.
+option(TELA_MAGI2_EXPERIMENTAL "Build experimental MAGI-2 native forward backend" OFF)
+if(TELA_MAGI2_EXPERIMENTAL)
+  # M1: experimental single-device transformer; isolated from stable render CLI.
+  add_library(tela_magi2_forward STATIC src/models/magi2/forward.cu)
+  target_link_libraries(tela_magi2_forward PUBLIC tela_magi2_contract tela_common tela_kernels tela_core CUDA::cudart)
+  target_include_directories(tela_magi2_forward PUBLIC src)
+  tela_apply_warnings(tela_magi2_forward)
+  add_executable(tela-magi2-forward apps/magi2_forward/main.cpp)
+  target_link_libraries(tela-magi2-forward PRIVATE tela_magi2_forward)
+  tela_apply_warnings(tela-magi2-forward)
+endif()
+
 add_library(tela_engine_util STATIC
   src/engine/options.cpp
   src/engine/banner.cpp
@@ -437,6 +459,11 @@ add_library(tela_wan_vae STATIC
 )
 target_link_libraries(tela_wan_vae PUBLIC tela_common)
 tela_apply_warnings(tela_wan_vae)
+if(TELA_MAGI2_EXPERIMENTAL)
+  add_executable(tela-magi2-wan apps/magi2_wan/main.cpp)
+  target_link_libraries(tela-magi2-wan PRIVATE tela_wan_vae)
+  tela_apply_warnings(tela-magi2-wan)
+endif()
 
 add_library(tela_seedvr2 STATIC
   src/models/seedvr2/options.cpp
@@ -918,6 +945,7 @@ if(TELA_TESTS)
   tela_add_test(cpu health_residency tests/cpu/serve/health_residency.cpp tela_cli_support)
   tela_add_test(cpu latent_upscaler_cpu tests/cpu/models/latent_upscaler_cpu.cpp tela_cli_support)
   tela_add_test(cpu ideogram4_cpu tests/cpu/models/ideogram4_cpu.cpp tela_ideogram4)
+  tela_add_test(cpu magi2_contract tests/cpu/models/magi2_contract.cpp tela_magi2_contract)
   tela_add_test(cpu stack_headroom tests/cpu/cli/stack_headroom.cpp tela_cli_support)
   tela_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp tela_cli_support tela_h3_audio_vae)
   target_compile_definitions(test_fuzz_corpus_replay PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")

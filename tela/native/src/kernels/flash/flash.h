@@ -52,6 +52,20 @@ struct Args {
   __nv_bfloat16* out = nullptr;
   int kv_rows = 0;
   long long kv_row_stride = 0, kv_head_stride = 0;
+  // Optional FP32 zero-value attention sink logits, in natural logit units, one per Q head.
+  const float* head_sinks = nullptr;
+  // Optional CSR key-tile schedule for D=128 unsegmented full attention.
+  // Each query tile has 64 rows; entries index 64-key tiles (ascending,
+  // unique, at least one per query tile). Arrays are device memory.
+  const std::int32_t* tile_offsets = nullptr;
+  const std::int32_t* tile_indices = nullptr;
+  // Adaptive 64-key blocks: separate [ceil(kv_rows/64), kv_heads,128]
+  // centroids. Dynamic thresholding is on-chip per Q block/head. Protected
+  // rows are all outside [adaptive_begin,adaptive_end).
+  const __nv_bfloat16* pooled_k = nullptr;
+  const __nv_bfloat16* pooled_v = nullptr;
+  int adaptive_begin=0,adaptive_end=0,adaptive_local_tiles=1;
+  float adaptive_tau=1.f;
 
   Args& causal() noexcept {
     mask = Mask::causal;
