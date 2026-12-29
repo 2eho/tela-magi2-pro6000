@@ -1,4 +1,5 @@
 #include "models/magi2/forward.h"
+#include "models/magi2/expert_plan.h"
 #include "models/common/liteca.h"
 #include "models/common/spectral.h"
 #include "models/common/spectral_kernels.h"
@@ -688,7 +689,6 @@ __global__ void scatter_expert(float* acc,const B* out,const std::int32_t* tok,c
     const auto r=i/d,j=i%d;acc[std::size_t(tok[r])*d+j]+=wt[dst[r]]*f(out[i]);
   }
 }
-struct ExpertRows { std::size_t begin;int n,base,padded; };
 #include "models/magi2/packed_io.cuh"
 // Scale layout requires four-row alignment and the parent stride.
 linear::Coded coded_rows(linear::Coded x,int start,int n) {
@@ -1042,7 +1042,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
   Device<B> head(size(rows,d)),
             inputs(product(size(chunk,d),batch_size)),tmp(product(size(chunk,2*fdim),batch_size)),
             activated(product(size(chunk,fdim),batch_size)),outputs(product(size(chunk,d),batch_size));
-  Device<float> hf(size(rows,d)),logits(size(rows,e)),router(size(e,d)),bias(e),acc(size(rows,d)),
+  Device<float> hf(size(rows,d)),logits(size(rows,e)),router(size(e,d)),bias(e),acc(fused?0:size(rows,d)),
                 prob(product(size(rows,k),heads));
   Device<std::int32_t> ids(size(rows,k)),all_counts(size(heads,e));
   kernels::moe::Shape shape{};shape.hidden=d;shape.inter=fdim;shape.experts=e;shape.top_k=k;
@@ -1132,7 +1132,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
         const auto ring=prefetch?batch_no%2:0;
         auto* fence=opts.layer_cache&&prefetch?slots[ring]:nullptr;
         if(fence&&slot_used[ring])fence->consumed.wait_on(target);
-        std::size_t max_count=0;
+        std::array<ExpertSpan,32> spans{};
         std::vector<std::pair<std::size_t,ExpertSlot*>> fresh_bank;
         fresh_bank.reserve(count);
         for(int j=0;j<count;++j){
@@ -1153,7 +1153,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
           }
           batch[j]=slot;
           if(fresh)fresh_bank.push_back({bank,slot});
-          max_count=std::max(max_count,offsets[expert+1]-offsets[expert]);
+          spans[j]={offsets[expert],offsets[expert+1]};
         }
         const auto bytes=fresh_bank.empty()?0:cache->batch_io->load(gu,dw,fresh_bank,target,uploader);
         cache->dma_bytes+=bytes;if(bytes)++cache->dma_batches;
@@ -1166,18 +1166,13 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
         }
         // All jobs in a round run in one up and one down CTA schedule.
         // Each expert retains independent scale and input quantization.
-        for(std::size_t done=0;done<max_count;done+=chunk){
-          std::vector<int> ns(count,0);
-          int packed_rows=0;
+        for(;;){
+          std::array<ExpertRows,32> round{};
+          const int packed_rows=next_expert_round({spans.data(),std::size_t(count)},
+              {round.data(),std::size_t(batch_size)},chunk,opts.group_quant);
+          if(!packed_rows)break;
           if(fused){
-            auto desc=std::make_unique<std::vector<ExpertRows>>(batch_size);
-            for(int j=0;j<count;++j){
-              const int expert=active[base+j];const auto first=offsets[expert]+done,end=offsets[expert+1];
-              const int n=first<end?int(std::min<std::size_t>(chunk,end-first)):0;
-              const int padded=opts.group_quant?((n+3)&~3):n;
-              (*desc)[j]={first,n,opts.group_quant?packed_rows:j*chunk,padded};
-              packed_rows+=padded;
-            }
+            auto desc=std::make_unique<std::vector<ExpertRows>>(round.begin(),round.begin()+batch_size);
             pending_rows.push_back(std::move(desc));row_jobs.copy(pending_rows.back()->data(),s);
             if(opts.group_quant){
               map_expert_rows<<<count,k_threads,0,s>>>(row_jobs.get(),route.pair_token,route.pair_dst,
@@ -1201,13 +1196,9 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
                   packed_rows,down?fdim:d,act_codes.get(),s);
             }
             for(int j=0;j<count;++j){
-              const int expert=active[base+j];
-              const auto begin=offsets[expert]+done,end=offsets[expert+1];
-              if(begin>=end)continue;
-              const int n=int(std::min<std::size_t>(chunk,end-begin));
-              ns[j]=n;
+              const auto& [begin,n,first,padded]=round[j];
+              if(!n)continue;
               const int kcols=down?fdim:d,ncols=down?d:2*fdim;
-              const int first=opts.group_quant?(*pending_rows.back())[j].base:j*chunk;
               B* x=down?activated.get()+size(first,fdim):inputs.get()+size(first,d);
               B* y=down?outputs.get()+size(first,d):tmp.get()+size(first,2*fdim);
               if(!down&&!fused){
@@ -1237,8 +1228,8 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
           }else if(fused){
             batch_swiglu7<<<dim3(grids(size(chunk,fdim)),count),k_threads,0,s>>>(tmp.get(),activated.get(),
                          row_jobs.get(),chunk,fdim);launch_check();
-          }else for(int j=0;j<count;++j)if(ns[j])swiglu(tmp.get()+size(j*chunk,2*fdim),
-                     activated.get()+size(j*chunk,fdim),ns[j],fdim,s);
+          }else for(int j=0;j<count;++j)if(round[j].n)swiglu(tmp.get()+size(j*chunk,2*fdim),
+                     activated.get()+size(j*chunk,fdim),round[j].n,fdim,s);
           launch(true);
           if(opts.group_quant){
             move_expert_rows<true><<<std::min(65535,packed_rows),k_threads,0,s>>>(
@@ -1247,8 +1238,8 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
           }else if(fused){
             batch_scatter_pairs<<<dim3(grids(size(chunk,d)),count),k_threads,0,s>>>(outputs.get(),
                  route.pair_dst,row_jobs.get(),pair_output,chunk,d);launch_check();
-          }else for(int j=0;j<count;++j)if(ns[j]){
-            const auto begin=offsets[active[base+j]]+done;const auto n_d=size(ns[j],d);
+          }else for(int j=0;j<count;++j)if(round[j].n){
+            const auto begin=round[j].begin;const auto n_d=size(round[j].n,d);
             scatter_expert<<<grids(n_d),k_threads,0,s>>>(acc.get(),outputs.get()+size(j*chunk,d),
                     route.pair_token+begin,route.pair_dst+begin,prob.get()+h*pairs,d,n_d);launch_check();
           }
@@ -1258,7 +1249,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
           slot_used[ring]=true;
         }else if(prefetch)for(auto* slot:batch)slot->consumed.record(s);
       }
-      if(fused)combine_pair_outputs<<<grids(acc.n),k_threads,0,s>>>(pair_output,prob.get()+h*pairs,routed,mid,d,h,k,acc.n);
+      if(fused)combine_pair_outputs<<<grids(head.n),k_threads,0,s>>>(pair_output,prob.get()+h*pairs,routed,mid,d,h,k,head.n);
       else store_head<<<grids(acc.n),k_threads,0,s>>>(acc.get(),routed,mid,d,h,acc.n);
       launch_check();
       continue;

@@ -1,4 +1,5 @@
 #include "models/magi2/contract.h"
+#include "models/magi2/expert_plan.h"
 #include <array>
 #include <bit>
 #include <fstream>
@@ -20,8 +21,68 @@ template<class F> void fails(F fn) {
   check(failed,"expected rejection");
 }
 }
+static void check_expert_rounds() {
+  std::array<ExpertSpan, 3> skew{{{0, 1}, {1, 8193}, {8193, 8200}}};
+  std::array<ExpertRows, 4> plan{};
+  check(next_expert_round(skew, plan, 1024, true) == 4096, "pack available rows");
+  check(plan[0].padded == 4 && plan[1].base == 4 && plan[1].n == 4092 && plan[2].n == 0,
+        "large expert borrows three spare chunks");
+  check(next_expert_round(skew, plan, 1024, true) == 4096 && plan[1].begin == 4093,
+        "split expert continues at correct row");
+  check(next_expert_round(skew, plan, 1024, true) == 12 && plan[1].n == 4 &&
+        plan[2].n == 7 && plan[2].base == 4, "partial final batch");
+  check(next_expert_round(skew, plan, 1024, true) == 0, "stop at end of group");
+  fails([&]{ next_expert_round(skew, plan, 5, true); });
+  fails([&]{ next_expert_round(skew, plan, 0, false); });
+  fails([&]{ next_expert_round(skew, std::span(plan).first(2), 1024, true); });
+  skew[0] = {5, 4};
+  fails([&]{ next_expert_round(skew, plan, 4, true); });
+
+  std::mt19937 rng(22);
+  for (int trial = 0; trial < 256; ++trial) {
+    const int group = 1 + int(rng() % 32);
+    const int chunk = 4 * (1 + int(rng() % 256));
+    const int count = 1 + int(rng() % group);
+    std::vector<ExpertSpan> initial;
+    std::vector<ExpertRows> jobs(group);
+    std::size_t total = 0;
+    for (int i = 0; i < count; ++i) {
+      const auto n = rng() % (chunk * 6);
+      initial.push_back({total, total + n});
+      total += n;
+    }
+    for (const bool packed : {false, true}) {
+      auto spans = initial;
+      std::size_t done = 0;
+      for (;;) {
+        const auto before = spans;
+        const int used = next_expert_round(spans, jobs, chunk, packed);
+        if (!used) break;
+        int checked = 0;
+        for (int j = 0; j < count; ++j) {
+          const auto& r = jobs[j];
+          check(r.begin == before[j].begin && r.begin + r.n == spans[j].begin &&
+                spans[j].begin <= initial[j].end, "monotone expert source");
+          check(r.n >= 0 && r.padded >= r.n && r.base + r.padded <= group * chunk,
+                "expert workspace bounds");
+          if (packed) {
+            check(r.base == checked && !(r.padded % 4) && r.padded - r.n < 4, "scale layout");
+          } else {
+            check(r.base == j * chunk && r.n <= chunk && r.n == r.padded, "fixed stride");
+          }
+          checked += r.padded;
+          done += r.n;
+        }
+        check(checked == used && done <= total, "expert launch length");
+      }
+      check(done == total, "all assignments consumed once");
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   try {
+    check_expert_rounds();
     // Bias changes the selected expert without contaminating mixture weights.
     const std::array<float,3> logits{0, 0.69314718f, -0.69314718f};
     const std::array<float,3> bias{0.f, -1.f, 1.f};
