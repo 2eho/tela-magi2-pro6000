@@ -71,6 +71,7 @@ struct ForwardOptions {
   std::uint64_t liteca_cache_bytes=std::uint64_t(24)<<30;
   bool layer_cache = false;  // Stage whole expert banks within expert_cache_bytes before sampling.
   bool group_quant = false;  // Quantize independent rows from a whole expert group in one launch.
+  int lookahead_heads = 0;  // Stage this many complete MoE heads while attention is running.
   bool native_dense_fp4=false; // aligned packed dense matrices, Blackwell only
   bool native_experts_fp4=false; // explicit experimental opt-in, Blackwell only
   bool fused_expert_io=false; // one group gather/SwiGLU/scatter + deterministic pair combine

@@ -145,6 +145,7 @@ int main(int argc,char** argv){
     if(const char* env=std::getenv("TELA_MAGI2_FP4_TFLOPS"))options.assumed_fp4_tflops=real(env,"assumed FP4 TFLOPS");
     if(const char* env=std::getenv("TELA_MAGI2_LAYER_CACHE"))options.layer_cache=std::string(env)=="1";
     if(const char* env=std::getenv("TELA_MAGI2_GROUP_QUANT"))options.group_quant=std::string(env)=="1";
+    if(const char* env=std::getenv("TELA_MAGI2_LOOKAHEAD_HEADS"))options.lookahead_heads=integer(env,"lookahead heads");
     if(options.group_quant&&(!options.fused_expert_io||options.expert_group_size<2||options.expert_chunk%4))
       throw std::invalid_argument("group quantization requires grouped fused experts and a multiple-of-four chunk");
     const char* cache_env=std::getenv("TELA_MAGI2_CACHE_GIB");
@@ -235,6 +236,7 @@ int main(int argc,char** argv){
       if(options.liteca_audio_mix!=1.f)meta.emplace_back("liteca_audio_mix",std::to_string(options.liteca_audio_mix));
       if(options.dense_cache_bytes)meta.emplace_back("dense_cache_limit_bytes",std::to_string(options.dense_cache_bytes));
       if(options.group_quant)meta.emplace_back("group_quant","packed_rows");
+      if(options.lookahead_heads)meta.emplace_back("lookahead_heads",std::to_string(options.lookahead_heads));
       write_safetensors(job.dst,tensors,meta);
       std::cout<<(sample?"wrote sampled MAGI-2 latents: ":"wrote one MAGI-2 denoiser forward: ")<<job.dst<<'\n';
       if(batch)std::cerr<<"magi2 batch item seconds "

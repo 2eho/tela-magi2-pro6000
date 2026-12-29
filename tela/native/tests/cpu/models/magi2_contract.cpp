@@ -22,6 +22,12 @@ template<class F> void fails(F fn) {
 }
 }
 static void check_expert_rounds() {
+  check(lookahead_banks(0, 16, 256, false) == 0, "disabled lookahead");
+  check(lookahead_banks(3, 16, 256, true) == 768, "lookahead head prefix");
+  fails([]{ lookahead_banks(17, 16, 256, true); });
+  fails([]{ lookahead_banks(-1, 16, 256, true); });
+  fails([]{ lookahead_banks(1, 16, 256, false); });
+  fails([]{ lookahead_banks(16, 16, std::numeric_limits<int>::max(), true); });
   std::array<ExpertSpan, 3> skew{{{0, 1}, {1, 8193}, {8193, 8200}}};
   std::array<ExpertRows, 4> plan{};
   check(next_expert_round(skew, plan, 1024, true) == 4096, "pack available rows");

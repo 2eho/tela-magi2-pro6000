@@ -580,9 +580,11 @@ void native_fp4_gqa(const flash::Args& full,int begin,int end,S s){
   };
   exact(0,begin);exact(end,full.rows-end);
 }
+template<class StageExperts>
 void attention(const ArchConfig& a,const Safetensors& ws,const std::string& p,const Groups& g,int ng,
                const B* h,B* out,const std::uint32_t* perm,const float2* rope,int pairs,
-               int valid,int chunk,bool native_dense,const AttentionTiles* tiles,const ForwardOptions* adaptive,S s) {
+               int valid,int chunk,bool native_dense,const AttentionTiles* tiles,const ForwardOptions* adaptive,
+               S s,StageExperts&& stage_experts) {
   const int c=a.hidden,qh=a.attention_q,kh=a.attention_kv,d=a.attention_head_dim;
   const int qcols=qh*d,kcols=kh*d,wide=qcols+2*kcols,rows=g.rows;
   Device<B> x(size(rows,c));group_rms(ws,p+"pre_norm.weight",g,ng,h,x.get(),c,s);
@@ -594,12 +596,15 @@ void attention(const ArchConfig& a,const Safetensors& ws,const std::string& p,co
   Device<B> q(size(rows,qcols)),k(size(rows,kcols)),v(size(rows,kcols));
   unpack_qkv<<<dim3(unsigned(rows),unsigned(qh+2*kh)),128,0,s>>>(qkv.get(),qn.get(),kn.get(),rope,perm,
       q.get(),k.get(),v.get(),qh,kh,pairs,rows,ng,g.len[0],g.len[1]);launch_check();
-  Device<B> seq(size(rows,qcols));seq.zero(s);
+  // Unpack has consumed QKV on this stream. Its allocation fits the smaller
+  // attention result, including zeroes for rows outside the valid prefix.
+  B* seq=qkv.get();
+  CUDA_CHECK(cudaMemsetAsync(seq,0,q.n*sizeof(B),s));
   flash::Args args{};
   args.q=q.get();args.k=k.get();args.v=v.get();args.rows=valid;args.kv_rows=valid;
   args.q_heads=qh;args.kv_heads=kh;args.head_dim=d;
   args.row_stride=qcols;args.kv_row_stride=kcols;args.head_stride=d;args.kv_head_stride=d;
-  args.mask=flash::Mask::full;args.out=seq.get();args.head_sinks=sinks.get();
+  args.mask=flash::Mask::full;args.out=seq;args.head_sinks=sinks.get();
   Device<B> pooled_k,pooled_v;
   if(tiles&&adaptive&&adaptive->fp4_attention&&tiles->video_rows>tiles->locked_rows){
     native_fp4_gqa(args,tiles->locked_rows,tiles->video_rows,s);
@@ -612,9 +617,10 @@ void attention(const ArchConfig& a,const Safetensors& ws,const std::string& p,co
     args.adaptive_tau=adaptive->adaptive_tau;args.adaptive_local_tiles=adaptive->adaptive_local_tiles;
   }else if(tiles){args.tile_offsets=tiles->offsets.get();args.tile_indices=tiles->indices.get();}
   if(!(tiles&&adaptive&&adaptive->fp4_attention&&tiles->video_rows>tiles->locked_rows))flash::attend(args,s);
-  Device<B> sorted(size(rows,qcols));
-  gate_reorder<<<grids(sorted.n),k_threads,0,s>>>(seq.get(),gate.get(),perm,sorted.get(),qh,d,sorted.n);launch_check();
-  group_linear(ws,p+"linear_proj.weight",g,ng,sorted.get(),out,qcols,c,s,native_dense,chunk);
+  stage_experts();
+  // Flash is the last reader of Q. Reuse it for the permuted output.
+  gate_reorder<<<grids(q.n),k_threads,0,s>>>(seq,gate.get(),perm,q.get(),qh,d,q.n);launch_check();
+  group_linear(ws,p+"linear_proj.weight",g,ng,q.get(),out,qcols,c,s,native_dense,chunk);
 }
 __global__ void swiglu7_kernel(const B* in,B* out,int width,std::size_t n) {
   for(std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=std::size_t(gridDim.x)*blockDim.x){
@@ -992,8 +998,10 @@ struct NativeCache {
   }
 };
 #include "models/magi2/resident_impl.cuh"
+#include "models/magi2/attention_prefetch.cuh"
 void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string& p,
-                    const B* split,B* routed,int rows,int chunk,bool native_fp4,bool prefetch,int batch_size,int layer,NativeCache* cache,const ForwardOptions& opts,S s){
+                    const B* split,B* routed,int rows,int chunk,bool native_fp4,bool prefetch,int batch_size,int layer,
+                    NativeCache* cache,const ForwardOptions& opts,S s,std::span<ExpertSlot> staged){
   const int e=a.experts_per_head, heads=a.expert_heads,d=a.expert_input_width(),
     fdim=a.expert_width,total=a.expert_count(),mid=a.split_width,k=a.top_k;
   const ExpertBank gu(ws,p+"W_gate_up",total,2*fdim,d);
@@ -1142,7 +1150,10 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
           if(resident_slots){
             slot=resident_slots+bank;
             ++cache->hits;
-          }else if(opts.layer_cache)++cache->misses;
+          }else if(opts.layer_cache){
+            ++cache->misses;
+            if(bank<staged.size())slot=&staged[bank];
+          }
           else slot=cache->lookup(layer,bank,d,fdim,admission[bank],fresh);
           if(!slot){
             const auto ix=ring*batch_size+j;
@@ -1303,7 +1314,8 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
   }
 }
 void moe_layer(const ArchConfig& a,const Safetensors& ws,const std::string& p,const Groups& g,
-               const B* h,B* y,int chunk,int expert_chunk,bool native_fp4,bool native_dense,bool prefetch,int group_size,int layer,NativeCache* cache,const ForwardOptions& opts,S s){
+               const B* h,B* y,int chunk,int expert_chunk,bool native_fp4,bool native_dense,bool prefetch,int group_size,
+               int layer,NativeCache* cache,const ForwardOptions& opts,S s,std::span<ExpertSlot> staged){
   const int c=a.hidden,mid=a.split_width,rows=g.rows;
   Device<B> x(size(rows,c));
   // Unlike the ordinary layer norm, MoE always has separate per-modality weights.
@@ -1311,7 +1323,7 @@ void moe_layer(const ArchConfig& a,const Safetensors& ws,const std::string& p,co
   {
     Device<B> split(size(rows,mid)),routed(size(rows,mid));
     group_linear(ws,p+"split_linear.weight",g,1,x.get(),split.get(),c,mid,s,native_dense,chunk);
-    routed_experts(a,ws,p+"moe_mlp.",split.get(),routed.get(),rows,expert_chunk,native_fp4,prefetch,group_size,layer,cache,opts,s);
+    routed_experts(a,ws,p+"moe_mlp.",split.get(),routed.get(),rows,expert_chunk,native_fp4,prefetch,group_size,layer,cache,opts,s,staged);
     group_linear(ws,p+"merge_linear.weight",g,1,routed.get(),y,mid,c,s,native_dense,chunk);
   }
   Device<B> shared(size(rows,c)),specific(size(rows,c));
@@ -1434,6 +1446,9 @@ static void forward_impl(const ArchConfig& a,const Safetensors& ws,const Forward
     CUDA_CHECK(cudaStreamSynchronize(stream));return;
   }
   Mhc h(in.rows,a.hidden);Device<B> branch(size(in.rows,a.hidden));
+  std::optional<AttentionPrefetch> early;
+  if(opts.lookahead_heads&&cache->resident_layers.size()<a.moe_layers.size())
+    early.emplace(a,opts,*cache);
   for(int layer=0;layer<a.layers;++layer){
     const bool multimodal=std::find(a.multimodal_layers.begin(),a.multimodal_layers.end(),layer)!=a.multimodal_layers.end();
     const bool routed=std::find(a.moe_layers.begin(),a.moe_layers.end(),layer)!=a.moe_layers.end();
@@ -1442,18 +1457,23 @@ static void forward_impl(const ArchConfig& a,const Safetensors& ws,const Forward
     const bool dense_layer=opts.full_attention_every>0&&layer%opts.full_attention_every==0;
     const bool adaptive=(opts.adaptive_attention||opts.fp4_attention)&&tiles&&!dense_layer&&step>=opts.adaptive_warmup_steps&&
        step<a.inference_steps-opts.adaptive_tail_steps&&in.valid>=opts.adaptive_min_rows;
+    std::span<ExpertSlot> staged;
     attention(a,ws,prefix+"attention.",groups,ng,h.x.get(),branch.get(),perm.get(),rope.get(),pairs,
         in.valid,opts.row_chunk,opts.native_dense_fp4,
-        dense_layer?nullptr:tiles,adaptive?&opts:nullptr,stream);
+        dense_layer?nullptr:tiles,adaptive?&opts:nullptr,stream,[&]{
+          if(early&&routed&&!cache->resident_layers.contains(layer))
+            staged=early->stage(ws,prefix+"mlp.moe_mlp.",stream);
+        });
     mhc_post(states.get(),branch.get(),h,in.rows,a.hidden,stream,
         liteca_cache?liteca_cache->record(layer*2):LiteCaRecord{});
     mhc_pre(ws,prefix+"mhc_mlp.",groups,ng,states.get(),h,a.hidden,opts.row_chunk,stream);
-    if(routed)moe_layer(a,ws,prefix+"mlp.",groups,h.x.get(),branch.get(),opts.row_chunk,opts.expert_chunk,opts.native_experts_fp4,opts.native_dense_fp4,opts.prefetch_experts,opts.expert_group_size,layer,cache,opts,stream);
+    if(routed)moe_layer(a,ws,prefix+"mlp.",groups,h.x.get(),branch.get(),opts.row_chunk,opts.expert_chunk,opts.native_experts_fp4,opts.native_dense_fp4,opts.prefetch_experts,opts.expert_group_size,layer,cache,opts,stream,staged);
     else dense_mlp(a,ws,prefix+"mlp.",groups,ng,h.x.get(),branch.get(),opts.row_chunk,opts.native_dense_fp4,stream,cache->dense,opts);
     mhc_post(states.get(),branch.get(),h,in.rows,a.hidden,stream,
         liteca_cache?liteca_cache->record(layer*2+1):LiteCaRecord{});
     if(opts.verbose){CUDA_CHECK(cudaStreamSynchronize(stream));std::fprintf(stderr,"magi2 layer %d/%d complete\n",layer+1,a.layers);}
   }
+  early.reset(); // Release temporary banks before the LiteCa history update.
   if(step==0&&opts.dense_cache_bytes)
     std::fprintf(stderr,"magi2 dense MLP cached %zu matrices, %.2f MiB\n",cache->dense.matrices.size(),double(cache->dense.bytes)/(1<<20));
   post_embed(a,ws,groups,perm.get(),states.get(),output,opts.row_chunk,stream);

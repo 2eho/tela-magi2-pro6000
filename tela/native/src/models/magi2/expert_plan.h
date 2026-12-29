@@ -8,6 +8,14 @@
 
 namespace tela::models::magi2 {
 
+inline int lookahead_banks(int heads, int total_heads, int experts_per_head, bool streamed_group) {
+  if (!heads) return 0;
+  if (heads < 0 || heads > total_heads || !streamed_group || experts_per_head <= 0 ||
+      experts_per_head > std::numeric_limits<int>::max() / heads)
+    throw std::invalid_argument("magi2 lookahead needs valid heads, grouped layer cache and prefetch");
+  return heads * experts_per_head;
+}
+
 struct ExpertSpan {
   std::size_t begin, end;
 };

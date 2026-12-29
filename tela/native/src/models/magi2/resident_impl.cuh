@@ -39,6 +39,8 @@ std::vector<LayerLocation> rank_layers(const ArchConfig& a, const Safetensors& w
 // Whole-bank placement, disjoint from the host cache.
 void stage_resident_layers(const ArchConfig& a, const Safetensors& ws,
                            const ForwardOptions& opts, NativeCache& cache, int rows) {
+  const int early = lookahead_banks(opts.lookahead_heads, a.expert_heads, a.experts_per_head,
+                                    opts.layer_cache && opts.prefetch_experts && opts.group_quant);
   if (!opts.layer_cache) return;
   if (!opts.native_experts_fp4 || !linear::device_has_fp4() || opts.expert_group_size < 2 ||
       opts.expert_group_size > 32 || opts.roofline_streaming || !cache.capacity)
@@ -69,9 +71,11 @@ void stage_resident_layers(const ArchConfig& a, const Safetensors& ws,
   const auto count = std::min<std::size_t>(a.moe_layers.size(), cache.capacity / layer_bytes);
   if (!count) throw std::invalid_argument("magi2 --cache-gib too small for a whole MoE layer");
   const auto total = product(layer_bytes, count);
-  if (cache.reserve > std::numeric_limits<std::uint64_t>::max() - total)
+  const auto extra = count < a.moe_layers.size() ? product(bank_bytes, early) : 0;
+  if (extra > std::numeric_limits<std::uint64_t>::max() - total ||
+      cache.reserve > std::numeric_limits<std::uint64_t>::max() - total - extra)
     throw std::overflow_error("magi2 resident size overflow");
-  require_free_vram(device, ((total + cache.reserve - 1) >> 20) + 1);
+  require_free_vram(device, ((total + extra + cache.reserve - 1) >> 20) + 1);
   cache.resident_storage = Device<std::uint8_t>(total);
   const auto layers = rank_layers(a, ws);
   if (opts.prefetch_experts) {
