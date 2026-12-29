@@ -1060,12 +1060,16 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
   std::vector<kernels::moe::RouteWork> routes;
   for(int h=0;h<heads;++h)routes.push_back(kernels::moe::bind_route_work(
       route_storage.get()+route_stride*h,route_stride,rows,shape));
-  PackedScratch packed((gu.quantized()||dw.quantized())?max_elems:0);
-  ExpertSlot slot0(d,fdim,native_fp4,true),slot1(d,fdim,native_fp4,prefetch);
+  PackedScratch packed(batch_size==1&&(gu.quantized()||dw.quantized())?max_elems:0);
+  ExpertSlot slot0(d,fdim,native_fp4,batch_size==1),slot1(d,fdim,native_fp4,batch_size==1&&prefetch);
   ExpertSlot* slots[2]{&slot0,&slot1};
   std::vector<std::unique_ptr<ExpertSlot>> grouped_slots;
-  if(batch_size>1&&!resident_slots)for(int i=0;i<batch_size*(prefetch?2:1);++i)
-    grouped_slots.push_back(std::make_unique<ExpertSlot>(d,fdim,true,true));
+  std::optional<PackedBanks> group_ring;
+  if(batch_size>1&&!resident_slots){
+    if(opts.layer_cache&&prefetch)group_ring.emplace(a,*cache,2*batch_size);
+    else for(int i=0;i<batch_size*(prefetch?2:1);++i)
+      grouped_slots.push_back(std::make_unique<ExpertSlot>(d,fdim,true,true));
+  }
   std::vector<bool> grouped_used(grouped_slots.size(),false);
   Device<ExpertGemm> job_device(batch_size>1?1:0);
   S copy_stream=nullptr;
@@ -1151,9 +1155,12 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
           else slot=cache->lookup(layer,bank,d,fdim,admission[bank],fresh);
           if(!slot){
             const auto ix=ring*batch_size+j;
-            slot=grouped_slots[ix].get();
-            if(prefetch&&!fence&&grouped_used[ix])slot->consumed.wait_on(target);
-            grouped_used[ix]=true;
+            if(group_ring)slot=&group_ring->slots[ix];
+            else{
+              slot=grouped_slots[ix].get();
+              if(prefetch&&grouped_used[ix])slot->consumed.wait_on(target);
+              grouped_used[ix]=true;
+            }
             fresh=true;
           }
           batch[j]=slot;
