@@ -355,6 +355,28 @@ class Launcher(TemporaryCase):
         self.assertEqual(cmd[cmd.index("--target-layers") + 1], "24")
         self.assertFalse(self.out.exists())
 
+    def test_speed_96g_keeps_the_same_sampler_and_host_policy(self):
+        flags = ("--placement", "suffix", "--require-skip")
+        base = self.launch("--preset", "speed", *flags)
+        tuned = self.launch("--preset", "speed-96g", *flags)
+        self.assertEqual(base.returncode, 0, base.stderr)
+        self.assertEqual(tuned.returncode, 0, tuned.stderr)
+        expected = json.loads(base.stdout)
+        self.assertNotIn("TELA_MAGI2_LOOKAHEAD_HEADS", expected["sampler"])
+        self.assertEqual(expected["sampler"]["TELA_MAGI2_EXPERT_CHUNK"], "1024")
+        expected["sampler"].update(TELA_MAGI2_EXPERT_CHUNK="1280", TELA_MAGI2_LOOKAHEAD_HEADS="1")
+        self.assertEqual(json.loads(tuned.stdout), expected)
+
+    def test_bundle_overrides_are_validated(self):
+        profile = json.loads((ROOT / "pro6000.json").read_text())
+        path = self.dir / "settings.json"
+        for bad in ([], {"EXPERT_CHUNK": "large"}, {"LITECA": 0}):
+            profile["bundles"]["speed"]["overrides"] = bad
+            _ = path.write_text(json.dumps(profile))
+            invalid = self.launch("--settings", path, "--preset", "speed")
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertNotIn("Traceback", invalid.stderr)
+
     def test_speed_preset_rejects_conflicting_overrides(self):
         second = self.launch("--preset", "speed", "--experiment", "hybrid-step2")
         self.assertNotEqual(second.returncode, 0)

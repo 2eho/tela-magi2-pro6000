@@ -13,7 +13,11 @@
     "grouped-av": { "layers": 24, "reserve_gib": 5, "touch_dense_seconds": 0.37 }
   },
   "bundles": {
-    "speed": { "preset": "grouped-av", "experiment": "av-speed" }
+    "speed": { "preset": "grouped-av", "experiment": "av-speed" },
+    "speed-96g": {
+      "preset": "grouped-av", "experiment": "av-speed",
+      "overrides": { "EXPERT_CHUNK": 1280, "LOOKAHEAD_HEADS": 1 }
+    }
   },
   "experimental": {
     "av-speed": {

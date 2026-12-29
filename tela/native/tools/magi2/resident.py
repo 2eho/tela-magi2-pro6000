@@ -23,15 +23,21 @@ def build(args):
     steps = sampling_steps.resolve_steps(args.steps, profile)
     preset, experiment = args.preset, args.experiment
     bundles = profile.get("bundles", {})
+    overrides = {}
     if preset in bundles:
         if preset in profile["presets"] or experiment is not None:
             raise ValueError("a bundled preset cannot have a second preset or experiment")
-        preset, experiment = bundles[preset]["preset"], bundles[preset]["experiment"]
+        bundle = bundles[preset]
+        preset, experiment = bundle["preset"], bundle["experiment"]
         if not isinstance(experiment, str) or not experiment:
             raise ValueError("a bundled preset must specify an experiment")
+        overrides = bundle.get("overrides", {})
+        if not isinstance(overrides, dict):
+            raise ValueError("bundled preset overrides must be an object")
     values = {**profile["base"], **profile["presets"][preset]}
     if experiment:
         values.update(profile["experimental"][experiment])
+    values.update(overrides)
     host = profile.get("host_by_preset", {}).get(preset, {})
     layers = host.get("layers", profile["host_layers"])
     reserve = host.get("reserve_gib", 8)
