@@ -8,6 +8,7 @@
 #include "kernels/linear/input.cuh"
 #include "kernels/linear/int4_common.cuh"
 #include "kernels/linear/linear.h"
+#include "kernels/linear/nvfp4_expert.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/linear/nvfp4_internal.h"
 #include "kernels/linear/nvfp4_quant_common.cuh"
@@ -1159,6 +1160,23 @@ void unpack_weight_scales(const std::uint8_t* packed_k64n4, std::uint8_t* linear
 
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, Path path) {
   dispatch_gemm(detail::EpilogueKind::plain, x, w, y, {}, stream, path);
+}
+
+Coded quantize_expert_rows(ExpertInput op, const __nv_bfloat16* src, const int2* map,
+                           int rows, void* memory, cudaStream_t stream) {
+  if (rows <= 0 || !src || !map || !memory || !is_aligned_16(src) || !is_aligned_16(memory) ||
+      (op != ExpertInput::gather && op != ExpertInput::swiglu7))
+    throw std::invalid_argument("invalid packed NVFP4 expert input");
+#if defined(TELA_HAVE_SM120_ARCH)
+  check_sm120_device();
+  const int cols = op == ExpertInput::gather ? k_gather_cols : k_swiglu7_cols;
+  const auto out = layout_coded(memory, Input::plain, rows, cols, 0, Path::base, 0);
+  detail::launch_expert_rows_120a(op, src, map, out, stream);
+  return out;
+#else
+  (void)stream;
+  throw std::runtime_error("packed NVFP4 expert input was built without SM120a support");
+#endif
 }
 
 void grouped_multiply(const GroupedJob* jobs,const std::int32_t* offsets,

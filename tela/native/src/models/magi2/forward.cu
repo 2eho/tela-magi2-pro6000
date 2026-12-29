@@ -11,6 +11,7 @@
 #include "core/pinned_uploader.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/linear.h"
+#include "kernels/linear/nvfp4_expert.h"
 #include "kernels/flash/flash.h"
 #include "kernels/attn/phases.h"
 #include "kernels/common/launch.cuh"
@@ -1044,12 +1045,14 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
   if(!pair_output)pair_output=transient_output.get();
   if(opts.group_quant && (!fused || chunk%4 || d%64 || fdim%64))
     throw std::runtime_error("magi2 group quantization requires active fused IO, enough VRAM and chunk divisible by four");
+  const bool direct_codes = opts.group_quant && d == linear::nvfp4::k_gather_cols &&
+                            fdim == linear::nvfp4::k_swiglu7_cols;
   Device<ExpertRows> row_jobs(fused?batch_size:0);
   Device<int2> packed_map(opts.group_quant?size(chunk,batch_size):0);
   using Pair = __nv_bfloat162;
   Device<B> head(size(rows,d)),
-            inputs(product(size(chunk,d),batch_size)),tmp(product(size(chunk,2*fdim),batch_size)),
-            activated(product(size(chunk,fdim),batch_size)),outputs(product(size(chunk,d),batch_size));
+            inputs(direct_codes?0:product(size(chunk,d),batch_size)),tmp(product(size(chunk,2*fdim),batch_size)),
+            activated(direct_codes?0:product(size(chunk,fdim),batch_size)),outputs(product(size(chunk,d),batch_size));
   Device<float> hf(size(rows,d)),logits(size(rows,e)),router(size(e,d)),bias(e),acc(fused?0:size(rows,d)),
                 prob(product(size(rows,k),heads));
   Device<std::int32_t> ids(size(rows,k)),all_counts(size(heads,e));
@@ -1189,7 +1192,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
               map_expert_rows<<<count,k_threads,0,s>>>(row_jobs.get(),route.pair_token,route.pair_dst,
                   packed_map.get());
               launch_check();
-              move_expert_rows<false><<<std::min(65535,packed_rows),k_threads,0,s>>>(
+              if(!direct_codes)move_expert_rows<false><<<std::min(65535,packed_rows),k_threads,0,s>>>(
                   reinterpret_cast<const Pair*>(head.get()),reinterpret_cast<Pair*>(inputs.get()),
                   packed_map.get(),packed_rows,d/2);
             }else batch_gather_experts<<<dim3(grids(size(chunk,d)),count),k_threads,0,s>>>(head.get(),
@@ -1200,7 +1203,12 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
             ExpertGemm desc{};
             int jobs=0,tiles=0;
             linear::Coded packed_group{};
-            if(opts.group_quant){
+            if(direct_codes){
+              using linear::nvfp4::ExpertInput;
+              packed_group=linear::nvfp4::quantize_expert_rows(
+                  down?ExpertInput::swiglu7:ExpertInput::gather,down?tmp.get():head.get(),
+                  packed_map.get(),packed_rows,act_codes.get(),s);
+            }else if(opts.group_quant){
               packed_group=linear::nvfp4::quantize(linear::Input::plain,down?activated.get():inputs.get(),
                   packed_rows,down?fdim:d,act_codes.get(),s);
             }
@@ -1208,7 +1216,8 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
               const auto& [begin,n,first,padded]=round[j];
               if(!n)continue;
               const int kcols=down?fdim:d,ncols=down?d:2*fdim;
-              B* x=down?activated.get()+size(first,fdim):inputs.get()+size(first,d);
+              B* x=nullptr;
+              if(!opts.group_quant)x=down?activated.get()+size(first,fdim):inputs.get()+size(first,d);
               B* y=down?outputs.get()+size(first,d):tmp.get()+size(first,2*fdim);
               if(!down&&!fused){
                 const auto elements=size(n,d);
@@ -1229,7 +1238,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
           };
           launch(false);
           if(opts.group_quant){
-            packed_swiglu7<<<std::min(65535,packed_rows),k_threads,0,s>>>(
+            if(!direct_codes)packed_swiglu7<<<std::min(65535,packed_rows),k_threads,0,s>>>(
                 reinterpret_cast<const Pair*>(tmp.get()),reinterpret_cast<Pair*>(activated.get()),
                 packed_map.get(),packed_rows,fdim/2);launch_check();
           }else if(fused){
