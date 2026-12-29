@@ -6246,10 +6246,10 @@ index 0000000..57ed0f7
 +}
 diff --git a/native/tools/magi2/resident.py b/native/tools/magi2/resident.py
 new file mode 100644
-index 0000000..63d58e6
+index 0000000..7e725f3
 --- /dev/null
 +++ b/native/tools/magi2/resident.py
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,234 @@
 +"""Run prepared MAGI-2 jobs serially with one NVFP4 weight load on Linux."""
 +
 +import argparse
@@ -6260,7 +6260,7 @@ index 0000000..63d58e6
 +import subprocess
 +import sys
 +from pathlib import Path
-+from typing import TYPE_CHECKING
++from typing import TYPE_CHECKING, cast
 +
 +if TYPE_CHECKING or __package__:
 +    from . import sampling_steps
@@ -6274,18 +6274,21 @@ index 0000000..63d58e6
 +    profile = json.loads(args.settings.read_text())
 +    steps = sampling_steps.resolve_steps(args.steps, profile)
 +    preset, experiment = args.preset, args.experiment
-+    bundles = profile.get("bundles", {})
-+    overrides = {}
++    bundles = cast(dict[str, dict[str, object]], profile.get("bundles", {}))
++    overrides: dict[str, object] = {}
 +    if preset in bundles:
 +        if preset in profile["presets"] or experiment is not None:
 +            raise ValueError("a bundled preset cannot have a second preset or experiment")
 +        bundle = bundles[preset]
 +        preset, experiment = bundle["preset"], bundle["experiment"]
++        if not isinstance(preset, str) or not preset:
++            raise ValueError("a bundled preset must specify a base preset")
 +        if not isinstance(experiment, str) or not experiment:
 +            raise ValueError("a bundled preset must specify an experiment")
-+        overrides = bundle.get("overrides", {})
-+        if not isinstance(overrides, dict):
++        extra = bundle.get("overrides", {})
++        if not isinstance(extra, dict):
 +            raise ValueError("bundled preset overrides must be an object")
++        overrides = cast(dict[str, object], extra)
 +    values = {**profile["base"], **profile["presets"][preset]}
 +    if experiment:
 +        values.update(profile["experimental"][experiment])
@@ -6557,10 +6560,10 @@ index 0000000..f8f60a0
 +fi
 diff --git a/native/tools/magi2/test_resident.py b/native/tools/magi2/test_resident.py
 new file mode 100644
-index 0000000..5333ce6
+index 0000000..84e7a0b
 --- /dev/null
 +++ b/native/tools/magi2/test_resident.py
-@@ -0,0 +1,490 @@
+@@ -0,0 +1,493 @@
 +"""CPU contract tests for the opt-in MAGI-2 Linux host placement helper."""
 +
 +import json
@@ -6572,7 +6575,7 @@ index 0000000..5333ce6
 +from unittest.mock import patch
 +from functools import cached_property
 +from pathlib import Path
-+from typing import TYPE_CHECKING
++from typing import TYPE_CHECKING, cast
 +
 +ROOT = Path(__file__).resolve().parent
 +
@@ -6790,7 +6793,7 @@ index 0000000..5333ce6
 +            }
 +            (d / "manifest.json").write_text(json.dumps(meta))
 +
-+    def launch(self, *flags):
++    def launch(self, *flags: str | Path) -> subprocess.CompletedProcess[str]:
 +        m = self.a / "manifest.json"
 +        return subprocess.run(
 +            [
@@ -6924,17 +6927,20 @@ index 0000000..5333ce6
 +        tuned = self.launch("--preset", "speed-96g", *flags)
 +        self.assertEqual(base.returncode, 0, base.stderr)
 +        self.assertEqual(tuned.returncode, 0, tuned.stderr)
-+        expected = json.loads(base.stdout)
-+        self.assertNotIn("TELA_MAGI2_LOOKAHEAD_HEADS", expected["sampler"])
-+        self.assertEqual(expected["sampler"]["TELA_MAGI2_EXPERT_CHUNK"], "1024")
-+        expected["sampler"].update(TELA_MAGI2_EXPERT_CHUNK="1280", TELA_MAGI2_LOOKAHEAD_HEADS="1")
++        expected = cast(dict[str, object], json.loads(base.stdout))
++        sampler = cast(dict[str, str], expected["sampler"])
++        self.assertNotIn("TELA_MAGI2_LOOKAHEAD_HEADS", sampler)
++        self.assertEqual(sampler["TELA_MAGI2_EXPERT_CHUNK"], "1024")
++        sampler.update(TELA_MAGI2_EXPERT_CHUNK="1280", TELA_MAGI2_LOOKAHEAD_HEADS="1")
 +        self.assertEqual(json.loads(tuned.stdout), expected)
 +
 +    def test_bundle_overrides_are_validated(self):
-+        profile = json.loads((ROOT / "pro6000.json").read_text())
++        profile = cast(dict[str, object], json.loads((ROOT / "pro6000.json").read_text()))
++        bundles = cast(dict[str, dict[str, object]], profile["bundles"])
 +        path = self.dir / "settings.json"
-+        for bad in ([], {"EXPERT_CHUNK": "large"}, {"LITECA": 0}):
-+            profile["bundles"]["speed"]["overrides"] = bad
++        invalid_values: tuple[object, ...] = ([], {"EXPERT_CHUNK": "large"}, {"LITECA": 0})
++        for bad in invalid_values:
++            bundles["speed"]["overrides"] = bad
 +            _ = path.write_text(json.dumps(profile))
 +            invalid = self.launch("--settings", path, "--preset", "speed")
 +            self.assertNotEqual(invalid.returncode, 0)

@@ -35,8 +35,8 @@
  native/tools/magi2/fetch_reference.py          |  108 ++
  native/tools/magi2/host_cache.py               |  338 +++++
  native/tools/magi2/pro6000.json                |   40 +
- native/tools/magi2/resident.py                 |  231 ++++
+ native/tools/magi2/resident.py                 |  234 ++++
  native/tools/magi2/sampling_steps.py           |   39 +
  native/tools/magi2/test_host.sh                |   23 +
- native/tools/magi2/test_resident.py            |  490 +++++++
- 41 files changed, 6607 insertions(+), 25 deletions(-)
+ native/tools/magi2/test_resident.py            |  493 +++++++
+ 41 files changed, 6613 insertions(+), 25 deletions(-)
