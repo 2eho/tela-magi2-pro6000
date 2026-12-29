@@ -23,13 +23,14 @@
  native/tools/magi2/M1.md                     |  134 ++
  native/tools/magi2/README.md                 |  134 ++
  native/tools/magi2/RELEASE.md                |  177 +++
- native/tools/magi2/bridge.py                 |  501 ++++++++
+ native/tools/magi2/bridge.py                 |  516 ++++++++
  native/tools/magi2/build_magi2.sh            |   11 +
  native/tools/magi2/convert_wan.py            |   33 +
  native/tools/magi2/fetch_reference.py        |  108 ++
- native/tools/magi2/host_cache.py             |  325 +++++
- native/tools/magi2/pro6000.json              |   35 +
- native/tools/magi2/resident.py               |  215 ++++
+ native/tools/magi2/host_cache.py             |  338 +++++
+ native/tools/magi2/pro6000.json              |   36 +
+ native/tools/magi2/resident.py               |  225 ++++
+ native/tools/magi2/sampling_steps.py         |   39 +
  native/tools/magi2/test_host.sh              |   23 +
- native/tools/magi2/test_resident.py          |  388 ++++++
- 34 files changed, 5991 insertions(+), 25 deletions(-)
+ native/tools/magi2/test_resident.py          |  468 +++++++
+ 35 files changed, 6149 insertions(+), 25 deletions(-)

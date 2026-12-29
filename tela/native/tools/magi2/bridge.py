@@ -14,9 +14,15 @@ import time
 import json
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 import subprocess
 import sys
 import tempfile
+
+if TYPE_CHECKING or __package__:
+    from . import sampling_steps
+else:
+    import sampling_steps
 
 
 def load_upstream(args):
@@ -287,6 +293,8 @@ def run(args):
     # Source/config/shard identities are recorded. The codec weights themselves
     # are not hashed; do not replace checkpoint files in a resumable job.
     identity = {k:v for k,v in vars(args).items() if k not in ("fn","resume","output","workdir")}
+    if args.steps is None:
+        identity.pop("steps")  # Pre-override jobs used the hashed model config.
     for key in ("layer_cache", "host_layers", "group_quant", "dense_cache_mib", "touch_dense_seconds", "liteca_phase_io"):
         if not identity[key]: identity.pop(key)
     identity.pop("liteca_require_skip", None)  # Only affects when to abort a benchmark.
@@ -384,6 +392,7 @@ def run(args):
     if not (work/"sampled.ok").exists():
         with tempfile.TemporaryDirectory(prefix="sample-",dir=work) as td:
             temp=Path(td)/"sampled.safetensors"
+            config = sampling_steps.sampler_config(Path(args.config), args.steps, Path(td))
             # Keep stable on-disk identities for resume. Map memory files only
             # inside the sampler child, after the encoder has released its RAM.
             wrapper = []
@@ -391,7 +400,7 @@ def run(args):
                 wrapper = [sys.executable, str(Path(script).with_name("host_cache.py")), args.index,
                            "--config", args.config, "--target-layers", str(args.host_layers),
                            "--reserve", str(args.host_reserve_gib), "--touch-dense-seconds", str(args.touch_dense_seconds), "--"]
-            execute("sample",[*wrapper, args.native_bin, args.config, "{index}" if wrapper else args.index,
+            execute("sample",[*wrapper, args.native_bin, str(config), "{index}" if wrapper else args.index,
                         str(prepared), str(temp), "--sample", str(m["video_rows"]), str(m["audio_rows"]),
                         str(m["locked_video_rows"]), str(m["valid_rows"]), str(args.device)],env)
             os.replace(temp,sampled)
@@ -442,6 +451,7 @@ def main():
     dec.add_argument("--latents", required=True); dec.add_argument("--manifest", required=True); dec.add_argument("--output", required=True)
     dec.set_defaults(fn=decode)
     both = sub.add_parser("run"); common(both); prompt_arguments(both)
+    sampling_steps.add_steps(both)
     both.add_argument("--native-bin", required=True); both.add_argument("--index", required=True)
     both.add_argument("--profile", choices=("reference","pro6000"),default="reference",help="pro6000: experimental Blackwell NVFP4 speed profile")
     both.add_argument("--cache-reserve-gib", type=int, default=32)
@@ -492,6 +502,11 @@ def main():
     both.add_argument("--fp4-tflops",type=float,default=120.0,help="assumed effective expert TFLOP/s (not peak)")
     both.add_argument("--workdir", required=True); both.add_argument("--output", required=True); both.set_defaults(fn=run)
     args = p.parse_args()
+    if args.command == "run":
+        try:
+            args.steps = sampling_steps.resolve_steps(args.steps)
+        except (OSError, KeyError, ValueError) as exc:
+            p.error(str(exc))
     if bool(args.wan_bin) != bool(args.wan_weights):
         p.error("--wan-bin and --wan-weights must be supplied together")
     args.fn(args)

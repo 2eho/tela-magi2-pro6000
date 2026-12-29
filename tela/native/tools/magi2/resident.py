@@ -8,12 +8,19 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING or __package__:
+    from . import sampling_steps
+else:
+    import sampling_steps
 
 HERE = Path(__file__).resolve().parent
 
 
 def build(args):
     profile = json.loads(args.settings.read_text())
+    steps = sampling_steps.resolve_steps(args.steps, profile)
     preset, experiment = args.preset, args.experiment
     bundles = profile.get("bundles", {})
     if preset in bundles:
@@ -71,6 +78,8 @@ def build(args):
         "--placement",
         args.placement,
     ]
+    if steps is not None:
+        cmd += ["--steps", str(steps)]
     if reserve != 8:
         cmd += ["--reserve", str(reserve)]
     if refresh:
@@ -90,7 +99,7 @@ def build(args):
     cmd += [
         "--",
         str(args.native_bin.resolve(strict=True)),
-        str(args.config.resolve(strict=True)),
+        "{config}" if steps is not None else str(args.config.resolve(strict=True)),
         "{index}",
     ]
     layout = None
@@ -158,7 +167,8 @@ def build(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--settings", type=Path, default=HERE / "pro6000.json")
+    p.add_argument("--settings", type=Path, default=sampling_steps.SETTINGS)
+    sampling_steps.add_steps(p)
     p.add_argument("--placement", choices=("warm", "suffix"), default="warm")
     p.add_argument(
         "--preset",

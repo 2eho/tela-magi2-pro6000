@@ -4688,10 +4688,10 @@ index 0000000..5ba12c5
 +official Tela/Sand.ai release.
 diff --git a/native/tools/magi2/bridge.py b/native/tools/magi2/bridge.py
 new file mode 100755
-index 0000000..69801b0
+index 0000000..055810f
 --- /dev/null
 +++ b/native/tools/magi2/bridge.py
-@@ -0,0 +1,501 @@
+@@ -0,0 +1,516 @@
 +#!/usr/bin/env python3
 +"""Transitional IO bridge: upstream encoders/codecs, Tela native denoiser.
 +
@@ -4708,9 +4708,15 @@ index 0000000..69801b0
 +import json
 +import os
 +from pathlib import Path
++from typing import TYPE_CHECKING
 +import subprocess
 +import sys
 +import tempfile
++
++if TYPE_CHECKING or __package__:
++    from . import sampling_steps
++else:
++    import sampling_steps
 +
 +
 +def load_upstream(args):
@@ -4981,6 +4987,8 @@ index 0000000..69801b0
 +    # Source/config/shard identities are recorded. The codec weights themselves
 +    # are not hashed; do not replace checkpoint files in a resumable job.
 +    identity = {k:v for k,v in vars(args).items() if k not in ("fn","resume","output","workdir")}
++    if args.steps is None:
++        identity.pop("steps")  # Pre-override jobs used the hashed model config.
 +    for key in ("layer_cache", "host_layers", "group_quant", "dense_cache_mib", "touch_dense_seconds", "liteca_phase_io"):
 +        if not identity[key]: identity.pop(key)
 +    identity.pop("liteca_require_skip", None)  # Only affects when to abort a benchmark.
@@ -5078,6 +5086,7 @@ index 0000000..69801b0
 +    if not (work/"sampled.ok").exists():
 +        with tempfile.TemporaryDirectory(prefix="sample-",dir=work) as td:
 +            temp=Path(td)/"sampled.safetensors"
++            config = sampling_steps.sampler_config(Path(args.config), args.steps, Path(td))
 +            # Keep stable on-disk identities for resume. Map memory files only
 +            # inside the sampler child, after the encoder has released its RAM.
 +            wrapper = []
@@ -5085,7 +5094,7 @@ index 0000000..69801b0
 +                wrapper = [sys.executable, str(Path(script).with_name("host_cache.py")), args.index,
 +                           "--config", args.config, "--target-layers", str(args.host_layers),
 +                           "--reserve", str(args.host_reserve_gib), "--touch-dense-seconds", str(args.touch_dense_seconds), "--"]
-+            execute("sample",[*wrapper, args.native_bin, args.config, "{index}" if wrapper else args.index,
++            execute("sample",[*wrapper, args.native_bin, str(config), "{index}" if wrapper else args.index,
 +                        str(prepared), str(temp), "--sample", str(m["video_rows"]), str(m["audio_rows"]),
 +                        str(m["locked_video_rows"]), str(m["valid_rows"]), str(args.device)],env)
 +            os.replace(temp,sampled)
@@ -5136,6 +5145,7 @@ index 0000000..69801b0
 +    dec.add_argument("--latents", required=True); dec.add_argument("--manifest", required=True); dec.add_argument("--output", required=True)
 +    dec.set_defaults(fn=decode)
 +    both = sub.add_parser("run"); common(both); prompt_arguments(both)
++    sampling_steps.add_steps(both)
 +    both.add_argument("--native-bin", required=True); both.add_argument("--index", required=True)
 +    both.add_argument("--profile", choices=("reference","pro6000"),default="reference",help="pro6000: experimental Blackwell NVFP4 speed profile")
 +    both.add_argument("--cache-reserve-gib", type=int, default=32)
@@ -5186,6 +5196,11 @@ index 0000000..69801b0
 +    both.add_argument("--fp4-tflops",type=float,default=120.0,help="assumed effective expert TFLOP/s (not peak)")
 +    both.add_argument("--workdir", required=True); both.add_argument("--output", required=True); both.set_defaults(fn=run)
 +    args = p.parse_args()
++    if args.command == "run":
++        try:
++            args.steps = sampling_steps.resolve_steps(args.steps)
++        except (OSError, KeyError, ValueError) as exc:
++            p.error(str(exc))
 +    if bool(args.wan_bin) != bool(args.wan_weights):
 +        p.error("--wan-bin and --wan-weights must be supplied together")
 +    args.fn(args)
@@ -5365,10 +5380,10 @@ index 0000000..0cca6e4
 +    main()
 diff --git a/native/tools/magi2/host_cache.py b/native/tools/magi2/host_cache.py
 new file mode 100644
-index 0000000..526c200
+index 0000000..4c32482
 --- /dev/null
 +++ b/native/tools/magi2/host_cache.py
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,338 @@
 +"""Back selected disk shards by sealed Linux memory files for one command.
 +The original model files stay unchanged. A temporary index directory with the
 +same names links to the new files and to any shards already in shared memory.
@@ -5389,6 +5404,7 @@ index 0000000..526c200
 +import time
 +from contextlib import ExitStack
 +from pathlib import Path
++from typing import TYPE_CHECKING
 +
 +G = 1 << 30
 +LOW_BIT = bytes(x & 1 for x in range(256))
@@ -5545,6 +5561,7 @@ index 0000000..526c200
 +        help="prefer already cached files, or hold the last routed shards for reproducible benchmarks",
 +    )
 +    ap.add_argument("--config", type=Path, required=True)
++    ap.add_argument("--steps", type=int, help="set sampling steps in a temporary {config} file")
 +    ap.add_argument("--record", type=Path)
 +    if "--" not in sys.argv:
 +        ap.parse_args()
@@ -5554,6 +5571,8 @@ index 0000000..526c200
 +    cmd = sys.argv[cut + 1 :]
 +    if not cmd or not any(z in cmd for z in ("{index}", "{root}")):
 +        ap.error("command needs {index} or {root}")
++    if args.steps is not None and ("{config}" not in cmd or not 1 <= args.steps <= 2**31 - 1):
++        ap.error("--steps needs a positive 32-bit count and a {config} argument")
 +    if (
 +        not sys.platform.startswith("linux")
 +        or not 1 <= args.workers <= 16
@@ -5621,6 +5640,15 @@ index 0000000..526c200
 +        directory = Path(name)
 +        index = directory / args.index.name
 +        index.write_bytes(args.index.read_bytes())
++        if args.steps is not None:
++            if TYPE_CHECKING or __package__:
++                from . import sampling_steps
++            else:
++                import sampling_steps
++
++            config = sampling_steps.sampler_config(args.config, args.steps, directory)
++            cmd = [str(config) if x == "{config}" else x for x in cmd]
++            info["steps"] = args.steps
 +        live = {}
 +        with ExitStack() as files:
 +            for p in targets:
@@ -5696,11 +5724,12 @@ index 0000000..526c200
 +    sys.exit(main())
 diff --git a/native/tools/magi2/pro6000.json b/native/tools/magi2/pro6000.json
 new file mode 100644
-index 0000000..56b044c
+index 0000000..dd7a147
 --- /dev/null
 +++ b/native/tools/magi2/pro6000.json
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,36 @@
 +{
++  "default_steps": 25,
 +  "host_layers": 23,
 +  "base": {
 +    "CACHE_GIB": 88,
@@ -5737,10 +5766,10 @@ index 0000000..56b044c
 +}
 diff --git a/native/tools/magi2/resident.py b/native/tools/magi2/resident.py
 new file mode 100644
-index 0000000..1b266ae
+index 0000000..1ff0a5d
 --- /dev/null
 +++ b/native/tools/magi2/resident.py
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,225 @@
 +"""Run prepared MAGI-2 jobs serially with one NVFP4 weight load on Linux."""
 +
 +import argparse
@@ -5751,12 +5780,19 @@ index 0000000..1b266ae
 +import subprocess
 +import sys
 +from pathlib import Path
++from typing import TYPE_CHECKING
++
++if TYPE_CHECKING or __package__:
++    from . import sampling_steps
++else:
++    import sampling_steps
 +
 +HERE = Path(__file__).resolve().parent
 +
 +
 +def build(args):
 +    profile = json.loads(args.settings.read_text())
++    steps = sampling_steps.resolve_steps(args.steps, profile)
 +    preset, experiment = args.preset, args.experiment
 +    bundles = profile.get("bundles", {})
 +    if preset in bundles:
@@ -5814,6 +5850,8 @@ index 0000000..1b266ae
 +        "--placement",
 +        args.placement,
 +    ]
++    if steps is not None:
++        cmd += ["--steps", str(steps)]
 +    if reserve != 8:
 +        cmd += ["--reserve", str(reserve)]
 +    if refresh:
@@ -5833,7 +5871,7 @@ index 0000000..1b266ae
 +    cmd += [
 +        "--",
 +        str(args.native_bin.resolve(strict=True)),
-+        str(args.config.resolve(strict=True)),
++        "{config}" if steps is not None else str(args.config.resolve(strict=True)),
 +        "{index}",
 +    ]
 +    layout = None
@@ -5901,7 +5939,8 @@ index 0000000..1b266ae
 +
 +def main():
 +    p = argparse.ArgumentParser(description=__doc__)
-+    p.add_argument("--settings", type=Path, default=HERE / "pro6000.json")
++    p.add_argument("--settings", type=Path, default=sampling_steps.SETTINGS)
++    sampling_steps.add_steps(p)
 +    p.add_argument("--placement", choices=("warm", "suffix"), default="warm")
 +    p.add_argument(
 +        "--preset",
@@ -5956,6 +5995,51 @@ index 0000000..1b266ae
 +
 +if __name__ == "__main__":
 +    sys.exit(main())
+diff --git a/native/tools/magi2/sampling_steps.py b/native/tools/magi2/sampling_steps.py
+new file mode 100644
+index 0000000..ed521f5
+--- /dev/null
++++ b/native/tools/magi2/sampling_steps.py
+@@ -0,0 +1,39 @@
++"""Resolve the job schedule without changing the upstream MAGI-2 configuration."""
++
++import argparse
++import json
++from pathlib import Path
++
++SETTINGS = Path(__file__).resolve().with_name("pro6000.json")
++
++
++def add_steps(parser: argparse.ArgumentParser) -> None:
++    parser.add_argument(
++        "--steps", metavar="N|config",
++        help="positive Euler step count (default from pro6000.json), or 'config' to keep the model setting",
++    )
++
++
++def resolve_steps(request: str | None, profile: dict | None = None) -> int | None:
++    if request == "config":
++        return None
++    if request is None:
++        if profile is None or "default_steps" not in profile:
++            profile = json.loads(SETTINGS.read_text())
++        steps = profile["default_steps"]
++    else:
++        steps = int(request)
++    if type(steps) is not int or not 1 <= steps <= 2**31 - 1:
++        raise ValueError("steps must be a positive 32-bit integer")
++    return steps
++
++
++def sampler_config(source: Path, steps: int | None, directory: Path) -> Path:
++    if steps is None:
++        return source
++    config = json.loads(source.read_text())
++    config["evaluation_config"]["num_inference_steps"] = steps
++    target = directory / "sampler-config.json"
++    with target.open("x", encoding="utf-8") as out:
++        json.dump(config, out, indent=2, allow_nan=False)
++    return target
 diff --git a/native/tools/magi2/test_host.sh b/native/tools/magi2/test_host.sh
 new file mode 100755
 index 0000000..f8f60a0
@@ -5987,10 +6071,10 @@ index 0000000..f8f60a0
 +fi
 diff --git a/native/tools/magi2/test_resident.py b/native/tools/magi2/test_resident.py
 new file mode 100644
-index 0000000..89bec08
+index 0000000..8696148
 --- /dev/null
 +++ b/native/tools/magi2/test_resident.py
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,468 @@
 +"""CPU contract tests for the opt-in MAGI-2 Linux host placement helper."""
 +
 +import json
@@ -5999,8 +6083,10 @@ index 0000000..89bec08
 +import sys
 +import tempfile
 +import unittest
++from unittest.mock import patch
 +from functools import cached_property
 +from pathlib import Path
++from typing import TYPE_CHECKING
 +
 +ROOT = Path(__file__).resolve().parent
 +
@@ -6055,11 +6141,25 @@ index 0000000..89bec08
 +                probe,
 +                "{index}",
 +                "{root}",
++                "{config}",
 +            ],
 +            text=True,
 +            capture_output=True,
 +            check=False,
 +        )
++
++    def test_sampling_override_is_private_to_the_command(self):
++        model = json.loads(self.cfg.read_text())
++        model["evaluation_config"] = {"num_inference_steps": 16, "shift": 7}
++        self.cfg.write_text(json.dumps(model))
++        run = self.run_command(
++            "--copies", "0", "--steps", "25",
++            probe="import json, sys; print(json.dumps(json.load(open(sys.argv[3]))))",
++        )
++        self.assertEqual(run.returncode, 0, run.stderr)
++        self.assertEqual(json.loads(self.cfg.read_text()), model)
++        model["evaluation_config"]["num_inference_steps"] = 25
++        self.assertIn(model, [json.loads(line) for line in run.stdout.splitlines() if line.startswith("{")])
 +
 +    def test_dense_page_refresh_is_selective_and_shuts_down(self):
 +        report = self.dir / "stats.json"
@@ -6246,6 +6346,29 @@ index 0000000..89bec08
 +        self.assertIn("suffix", plan["command"])
 +        self.assertFalse(self.out.exists())
 +
++    def test_sampler_steps_default_and_overrides(self):
++        for flags, count in [((), 25), (("--steps", "16"), 16), (("--steps", "40"), 40)]:
++            r = self.launch("--preset", "speed", *flags)
++            self.assertEqual(r.returncode, 0, r.stderr)
++            cmd = json.loads(r.stdout)["command"]
++            self.assertEqual(cmd[cmd.index("--steps") + 1], str(count))
++            self.assertEqual(cmd[cmd.index("--") + 2], "{config}")
++        r = self.launch("--steps", "config")
++        cmd = json.loads(r.stdout)["command"]
++        self.assertNotIn("--steps", cmd)
++        self.assertEqual(cmd[cmd.index("--") + 2], str((self.a / "manifest.json").resolve()))
++        for invalid in ("0", "-1", "1.5", "2147483648"):
++            self.assertNotEqual(self.launch("--steps", invalid).returncode, 0)
++
++    def test_profile_controls_steps(self):
++        settings = self.dir / "profile.json"
++        profile = json.loads((ROOT / "pro6000.json").read_text())
++        profile["default_steps"] = 31
++        settings.write_text(json.dumps(profile))
++        r = self.launch("--settings", settings)
++        cmd = json.loads(r.stdout)["command"]
++        self.assertEqual(cmd[cmd.index("--steps") + 1], "31")
++
 +    def test_experimental_cache_is_explicit(self):
 +        r = self.launch("--preset", "grouped", "--experiment", "hybrid-trial")
 +        self.assertEqual(r.returncode, 0, r.stderr)
@@ -6375,6 +6498,47 @@ index 0000000..89bec08
 +        r = self.launch("--job", self.b, self.dir / "second")
 +        self.assertNotEqual(r.returncode, 0)
 +        self.assertIn("identical video grid", r.stderr)
++
++
++class BridgeSteps(TemporaryCase):
++    def test_sampler_config_and_resume_identity(self):
++        if TYPE_CHECKING or __package__:
++            from . import bridge
++        else:
++            import bridge
++
++        cfg = self.dir / "model.json"
++        cfg.write_text('{"evaluation_config":{"num_inference_steps":16}}')
++        index = self.dir / "index.json"
++        index.write_text('{"weight_map":{"x":"model.json"}}')
++        work = self.dir / "job"
++        argv = ["bridge.py", "run", "--upstream", ".", "--checkpoint-root", ".",
++                "--config", str(cfg), "--native-bin", sys.executable, "--index", str(index),
++                "--workdir", str(work), "--prompt", "test", "--output", str(self.dir / "out.mp4")]
++        seen = []
++
++        def execute(command, **kwargs):
++            if command[2] == "prepare":
++                Path(command[command.index("--tensors") + 1]).touch()
++                Path(command[command.index("--manifest") + 1]).write_text(
++                    '{"grid":[1,1,1],"video_rows":1,"audio_rows":1,"locked_video_rows":0,"valid_rows":2}'
++                )
++            elif "--sample" in command:
++                seen.append(json.loads(Path(command[1]).read_text())["evaluation_config"]["num_inference_steps"])
++                raise InterruptedError
++            else:
++                self.fail(command)
++
++        with patch.object(bridge.shutil, "which", return_value=None), patch.object(bridge.subprocess, "run", execute):
++            with patch.object(sys, "argv", argv), self.assertRaises(InterruptedError):
++                bridge.main()
++            with patch.object(sys, "argv", argv + ["--resume", "--steps", "40"]):
++                with self.assertRaisesRegex(ValueError, "resume parameters"):
++                    bridge.main()
++            with patch.object(sys, "argv", argv + ["--resume", "--steps", "25"]), self.assertRaises(InterruptedError):
++                bridge.main()
++        self.assertEqual(seen, [25, 25])
++        self.assertEqual(json.loads(cfg.read_text())["evaluation_config"]["num_inference_steps"], 16)
 +
 +
 +if __name__ == "__main__":

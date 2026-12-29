@@ -18,6 +18,7 @@ import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 G = 1 << 30
 LOW_BIT = bytes(x & 1 for x in range(256))
@@ -174,6 +175,7 @@ def main() -> int:
         help="prefer already cached files, or hold the last routed shards for reproducible benchmarks",
     )
     ap.add_argument("--config", type=Path, required=True)
+    ap.add_argument("--steps", type=int, help="set sampling steps in a temporary {config} file")
     ap.add_argument("--record", type=Path)
     if "--" not in sys.argv:
         ap.parse_args()
@@ -183,6 +185,8 @@ def main() -> int:
     cmd = sys.argv[cut + 1 :]
     if not cmd or not any(z in cmd for z in ("{index}", "{root}")):
         ap.error("command needs {index} or {root}")
+    if args.steps is not None and ("{config}" not in cmd or not 1 <= args.steps <= 2**31 - 1):
+        ap.error("--steps needs a positive 32-bit count and a {config} argument")
     if (
         not sys.platform.startswith("linux")
         or not 1 <= args.workers <= 16
@@ -250,6 +254,15 @@ def main() -> int:
         directory = Path(name)
         index = directory / args.index.name
         index.write_bytes(args.index.read_bytes())
+        if args.steps is not None:
+            if TYPE_CHECKING or __package__:
+                from . import sampling_steps
+            else:
+                import sampling_steps
+
+            config = sampling_steps.sampler_config(args.config, args.steps, directory)
+            cmd = [str(config) if x == "{config}" else x for x in cmd]
+            info["steps"] = args.steps
         live = {}
         with ExitStack() as files:
             for p in targets:

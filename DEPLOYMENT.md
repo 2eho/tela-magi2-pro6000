@@ -98,6 +98,13 @@ python native/tools/magi2/bridge.py run \
   --workdir ./magi2-job --output ./magi2.mp4
 ```
 
+Both `bridge.py run` and `resident.py` default to 25 steps. Use `--steps 40`
+or `--steps 16` to override the count. The launchers change only
+`evaluation_config.num_inference_steps` in a temporary sampler configuration.
+Direct native calls keep the supplied JSON. Pass `--steps config` to use that
+behavior in either launcher and to resume a bridge job created before the
+override was added. New jobs must resume with the same step setting.
+
 Custom geometry is an experimental wrapper-comparison path; remove
 `--width --height` for the official 540p 16:9 default (896x512).
 Add `--first-frame /path/image.png` or `--references /path/refs.json`.

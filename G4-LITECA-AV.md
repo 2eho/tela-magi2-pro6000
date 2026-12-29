@@ -16,23 +16,42 @@ INDEX=/models/MAGI-2-NVFP4/model.safetensors.index.json
 INPUT=./prepared
 python3 -B native/tools/magi2/resident.py \
   --config "$CFG" --index "$INDEX" --native-bin ./build-g4-av/tela-magi2-forward \
-  --preset grouped-av --placement suffix --experiment av-step2-mix \
-  --record placement-mix.json --job "$INPUT" mix.safetensors
+  --preset speed --placement suffix \
+  --record placement-25.json --job "$INPUT" sample-25.safetensors
 ```
 
 - 预检时加 `--dry-run`。可重复传入同网格、同音频行数、同锁定前缀长度的 `--job`，输出文件和计时记录必须各用新路径。下方的速度档另测了同进程连续两条。
-- 删除 `--experiment av-step2-mix` 可测相同布局下的全算。换成 `--experiment av-step2` 可测双路直接预测。避免在同一进程混用档位。
+- 上例使用默认的 25 步。改用 `--steps 40` 时也要更换输出和计时文件名。传 `--steps config` 沿用原模型配置。旧版 `bridge.py run` 的任务加 `--steps config --resume` 续跑。
+- 复现下方早期 16 步实验时，将 `--preset speed` 换成 `--preset grouped-av --steps 16` 可测相同布局下的全算。加 `--experiment av-step2-mix` 或 `--experiment av-step2` 可测两种音视频预测方式。避免在同一进程混用档位。
 - 两种实验都使用步号权重、秩 1、两个历史锚点、末两步全算。视频和音频的预测误差门限分别为 0.15、0.20，不会连续跳过两步。`av-step2-mix` 将预测和上次全算的音频速度各取一半。它不处理解码后的音轨。
 - 查看日志中的 `gate basis ready`、`active rows`、`forecast, transformer skipped` 和末尾总计。内存不足或预测误差过大可能全算。测速时可加 `--require-skip`，普通任务省略。退出采样器后再按输入清单解码。
 - 脚本读取 [pro6000.json](tela/native/tools/magi2/pro6000.json)。运行中按阶段复用 LiteCa 缓冲区，完整计算只保留旧锚点拟合所需的采样行。权重传输合并相邻且已激活的专家，保留各自尺度。对照与实验都启用常驻的压缩 MLP 权重和主存文件页刷新。
 
 ## 速度优先
 
-将上面示例中的 `--preset grouped-av --placement suffix --experiment av-step2-mix` 换成 `--preset speed --placement suffix`。不要同时传入 `--experiment`。如果要连续处理多条同布局任务，把它们作为多组 `--job` 一起传入，避免每条重复加载权重。
+使用 `--preset speed --placement suffix` 时不要同时传入 `--experiment`。如果要连续处理多条同布局、同步数任务，把它们作为多组 `--job` 一起传入，避免每条重复加载权重。
 
-`speed` 展开为 `grouped-av` 和 `av-speed`。这项实验采用 3 步预热、3 步刷新间隔，允许连续预测两步，最后两步全算。视频和音频预测误差门限分别放宽到 0.30 和 0.45，音频按 0.5 混合。仍保留 16 次更新，实际跳过的计算由预测误差检查决定。没有启用降分辨率的 Spectral Tracing。不要用下面两个旧档位的数据估计这个档位的画面质量。
+`speed` 展开为 `grouped-av` 和 `av-speed`。这项实验采用 3 步预热、3 步刷新间隔，允许连续预测两步，最后两步全算。视频和音频预测误差门限分别放宽到 0.30 和 0.45，音频按 0.5 混合。预测步仍更新采样状态，实际跳过的计算由预测误差检查决定。没有启用降分辨率的 Spectral Tracing。
+
+## 步数对照
+
+2026-12-29，MAGI-2 Base 482B，40 层全注意力，NVFP4，一张 RTX PRO 6000 Blackwell Server Edition，主存约 177 GiB。灰猫在窗台上拍蓝球，三档复用同一预处理输入，种子 42，848 × 480，12.5 fps，65 帧。使用上面的速度档参数和 `--require-skip`。每档测一次。
+
+| 步数 | 全算 / 预测 | 启动至首步 | 余下步骤 | 采样合计 | 视频解码 | 音频解码 | 采样加出片 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 10 / 6 | 38.325 | 138.060 | 176.385 | 2.059 | 0.205 | 179.279 |
+| [25，默认](https://github.com/2eho/tela-magi2-pro6000/releases/download/g4-steps-20261229/magi2-speed-25.mp4) | 14 / 11 | 23.404 | 199.897 | 223.301 | 1.002 | 0.021 | 224.761 |
+| [40](https://github.com/2eho/tela-magi2-pro6000/releases/download/g4-steps-20261229/magi2-speed-40.mp4) | 19 / 21 | 23.129 | 277.075 | 300.204 | 1.005 | 0.021 | 301.629 |
+
+单位为秒。每档独立启动采样进程，计到最后一步 GPU 同步。测试进程通过 IPC 共用预装的 12 层显存权重，另有 24 层专家在主存。普通独立启动需自行载入权重。三档显存峰值均为 93.85 GiB。16 步最终张量与之前独立构建的速度档一致。
+
+三档采样后顺序解码。出片含读取、视频与音频解码、编码及封装。表内不分摊 558.225 秒公共准备、16.085 秒解码器初始化和进程间隔。整批用时 1,289.23 秒，未重跑文本编码。[逐步日志](benchmarks/g4-speed-steps.csv)包含读盘量和权重传输计数。单个输入的预测次数和画面变化不能代表其他任务。
+
+## 16 步基线
 
 ### 同进程连续两条实测
+
+在速度档命令中加 `--steps 16` 复现此表。
 
 2026-12-29，单张 RTX PRO 6000 Blackwell Server Edition。与[社区版、Tela 全算](G4-482B.md#同卡实测)使用相同输入和种子 42。848 × 480，12.5 fps，65 帧，40 层，全注意力。一次启动 `resident.py`，用两个 `--job` 重复同一输入，分别写到两个新文件。测试加了 `--require-skip` 来确认跳步生效。
 

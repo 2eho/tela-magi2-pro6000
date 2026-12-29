@@ -6,8 +6,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from functools import cached_property
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parent
 
@@ -62,11 +64,25 @@ class Placement(TemporaryCase):
                 probe,
                 "{index}",
                 "{root}",
+                "{config}",
             ],
             text=True,
             capture_output=True,
             check=False,
         )
+
+    def test_sampling_override_is_private_to_the_command(self):
+        model = json.loads(self.cfg.read_text())
+        model["evaluation_config"] = {"num_inference_steps": 16, "shift": 7}
+        self.cfg.write_text(json.dumps(model))
+        run = self.run_command(
+            "--copies", "0", "--steps", "25",
+            probe="import json, sys; print(json.dumps(json.load(open(sys.argv[3]))))",
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(self.cfg.read_text()), model)
+        model["evaluation_config"]["num_inference_steps"] = 25
+        self.assertIn(model, [json.loads(line) for line in run.stdout.splitlines() if line.startswith("{")])
 
     def test_dense_page_refresh_is_selective_and_shuts_down(self):
         report = self.dir / "stats.json"
@@ -253,6 +269,29 @@ class Launcher(TemporaryCase):
         self.assertIn("suffix", plan["command"])
         self.assertFalse(self.out.exists())
 
+    def test_sampler_steps_default_and_overrides(self):
+        for flags, count in [((), 25), (("--steps", "16"), 16), (("--steps", "40"), 40)]:
+            r = self.launch("--preset", "speed", *flags)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            cmd = json.loads(r.stdout)["command"]
+            self.assertEqual(cmd[cmd.index("--steps") + 1], str(count))
+            self.assertEqual(cmd[cmd.index("--") + 2], "{config}")
+        r = self.launch("--steps", "config")
+        cmd = json.loads(r.stdout)["command"]
+        self.assertNotIn("--steps", cmd)
+        self.assertEqual(cmd[cmd.index("--") + 2], str((self.a / "manifest.json").resolve()))
+        for invalid in ("0", "-1", "1.5", "2147483648"):
+            self.assertNotEqual(self.launch("--steps", invalid).returncode, 0)
+
+    def test_profile_controls_steps(self):
+        settings = self.dir / "profile.json"
+        profile = json.loads((ROOT / "pro6000.json").read_text())
+        profile["default_steps"] = 31
+        settings.write_text(json.dumps(profile))
+        r = self.launch("--settings", settings)
+        cmd = json.loads(r.stdout)["command"]
+        self.assertEqual(cmd[cmd.index("--steps") + 1], "31")
+
     def test_experimental_cache_is_explicit(self):
         r = self.launch("--preset", "grouped", "--experiment", "hybrid-trial")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -382,6 +421,47 @@ class Launcher(TemporaryCase):
         r = self.launch("--job", self.b, self.dir / "second")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("identical video grid", r.stderr)
+
+
+class BridgeSteps(TemporaryCase):
+    def test_sampler_config_and_resume_identity(self):
+        if TYPE_CHECKING or __package__:
+            from . import bridge
+        else:
+            import bridge
+
+        cfg = self.dir / "model.json"
+        cfg.write_text('{"evaluation_config":{"num_inference_steps":16}}')
+        index = self.dir / "index.json"
+        index.write_text('{"weight_map":{"x":"model.json"}}')
+        work = self.dir / "job"
+        argv = ["bridge.py", "run", "--upstream", ".", "--checkpoint-root", ".",
+                "--config", str(cfg), "--native-bin", sys.executable, "--index", str(index),
+                "--workdir", str(work), "--prompt", "test", "--output", str(self.dir / "out.mp4")]
+        seen = []
+
+        def execute(command, **kwargs):
+            if command[2] == "prepare":
+                Path(command[command.index("--tensors") + 1]).touch()
+                Path(command[command.index("--manifest") + 1]).write_text(
+                    '{"grid":[1,1,1],"video_rows":1,"audio_rows":1,"locked_video_rows":0,"valid_rows":2}'
+                )
+            elif "--sample" in command:
+                seen.append(json.loads(Path(command[1]).read_text())["evaluation_config"]["num_inference_steps"])
+                raise InterruptedError
+            else:
+                self.fail(command)
+
+        with patch.object(bridge.shutil, "which", return_value=None), patch.object(bridge.subprocess, "run", execute):
+            with patch.object(sys, "argv", argv), self.assertRaises(InterruptedError):
+                bridge.main()
+            with patch.object(sys, "argv", argv + ["--resume", "--steps", "40"]):
+                with self.assertRaisesRegex(ValueError, "resume parameters"):
+                    bridge.main()
+            with patch.object(sys, "argv", argv + ["--resume", "--steps", "25"]), self.assertRaises(InterruptedError):
+                bridge.main()
+        self.assertEqual(seen, [25, 25])
+        self.assertEqual(json.loads(cfg.read_text())["evaluation_config"]["num_inference_steps"], 16)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 {
+  "default_steps": 25,
   "host_layers": 23,
   "base": {
     "CACHE_GIB": 88,
