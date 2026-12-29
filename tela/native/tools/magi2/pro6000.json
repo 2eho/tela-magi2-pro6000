@@ -8,6 +8,11 @@
     "DENSE_FP4": 1,
     "PREFETCH": 1
   },
+  "experimental": {
+    "hybrid-trial": { "LITECA": 1, "LITECA_HYBRID": 1, "LITECA_RANK": 2, "LITECA_AUDIO_MIX": 0.50, "LITECA_AUDIO_ERROR": 0.20, "LITECA_TAIL": 5 },
+    "hybrid-tail2": { "LITECA": 1, "LITECA_HYBRID": 1, "LITECA_RANK": 2, "LITECA_AUDIO_MIX": 0.50, "LITECA_AUDIO_ERROR": 0.20, "LITECA_TAIL": 2 },
+    "hybrid-step2": {"LITECA": 1, "LITECA_HYBRID": 1, "LITECA_RANK": 2, "LITECA_AUDIO_MIX": 0.5, "LITECA_AUDIO_ERROR": 0.2, "LITECA_TAIL": 2, "LITECA_STEP_CLOCK": 1}
+  },
   "presets": {
     "original-order": { "EXPERT_GROUP": 16, "EXPERT_CHUNK": 256, "ROW_CHUNK": 1024, "FUSED_EXPERT_IO": 0, "GROUP_QUANT": 0 },
     "fast": { "EXPERT_GROUP": 32, "EXPERT_CHUNK": 1024, "ROW_CHUNK": 4096, "FUSED_EXPERT_IO": 1, "GROUP_QUANT": 0 },

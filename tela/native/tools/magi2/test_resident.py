@@ -208,6 +208,52 @@ class Launcher(TemporaryCase):
         self.assertIn("suffix", plan["command"])
         self.assertFalse(self.out.exists())
 
+    def test_experimental_cache_is_explicit(self):
+        r = self.launch("--preset", "grouped", "--experiment", "hybrid-trial")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        opts = json.loads(r.stdout)["sampler"]
+        self.assertEqual(opts["TELA_MAGI2_LITECA"], "1")
+        self.assertEqual(opts["TELA_MAGI2_LITECA_HYBRID"], "1")
+        self.assertEqual(opts["TELA_MAGI2_GROUP_QUANT"], "1")
+        self.assertEqual(opts["TELA_MAGI2_CACHE_GIB"], "88")
+        self.assertAlmostEqual(float(opts["TELA_MAGI2_LITECA_AUDIO_ERROR"]), 0.2)
+        self.assertNotEqual(self.launch("--experiment", "no-such-mode").returncode, 0)
+
+    def test_tail_is_the_only_difference(self):
+        def options(name):
+            r = self.launch("--preset", "grouped", "--experiment", name)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout)["sampler"]
+        a, b = options("hybrid-trial"), options("hybrid-tail2")
+        self.assertEqual(a.pop("TELA_MAGI2_LITECA_TAIL"), "5")
+        self.assertEqual(b.pop("TELA_MAGI2_LITECA_TAIL"), "2")
+        self.assertEqual(a, b)
+
+    def test_step_clock_is_the_only_change(self):
+        plans = []
+        for name in ("hybrid-tail2", "hybrid-step2"):
+            r = self.launch("--preset", "grouped", "--experiment", name)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            plans.append(json.loads(r.stdout)["sampler"])
+        self.assertEqual(plans[1].pop("TELA_MAGI2_LITECA_STEP_CLOCK"), "1")
+        self.assertEqual(*plans)
+
+    def test_skip_guard_is_benchmark_only(self):
+        self.assertNotEqual(self.launch("--require-skip").returncode, 0)
+        r = self.launch("--experiment", "hybrid-trial", "--require-skip")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["sampler"]["TELA_MAGI2_LITECA_REQUIRE_SKIP"], "1")
+
+    def test_hybrid_requires_audio(self):
+        path = self.a / "manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["audio_rows"] = 0
+        path.write_text(json.dumps(manifest))
+        self.assertEqual(self.launch().returncode, 0)
+        r = self.launch("--experiment", "hybrid-trial")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("generated audio", r.stderr)
+
     def test_invalid_output(self):
         for args in (("--record", self.out), ("--job", self.b, self.out)):
             self.assertNotEqual(self.launch(*args).returncode, 0)

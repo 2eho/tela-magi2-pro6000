@@ -15,6 +15,14 @@ HERE = Path(__file__).resolve().parent
 def build(args):
     profile = json.loads(args.settings.read_text())
     values = {**profile["base"], **profile["presets"][args.preset]}
+    if args.experiment:
+        values.update(profile["experimental"][args.experiment])
+    if values.get("LITECA_STEP_CLOCK") and not values.get("LITECA_HYBRID"):
+        raise ValueError("LiteCa step clock requires hybrid mode")
+    if args.require_skip:
+        if not values.get("LITECA") or values.get("LITECA_MAX_SKIP", 1) <= 0:
+            raise ValueError("--require-skip needs enabled LiteCa with a positive skip limit")
+        values["LITECA_REQUIRE_SKIP"] = 1
     if not all(
         re.fullmatch("[A-Z][A-Z_0-9]*", k)
         and type(v) in (int, float)
@@ -92,6 +100,10 @@ def build(args):
             or valid > int(m["rows"])
         ):
             raise ValueError(f"invalid geometry in {src}")
+        if values.get("LITECA_HYBRID") and (
+            not a or not values.get("LITECA") or values.get("LITECA_MAX_SKIP", 1) > 1
+        ):
+            raise ValueError("hybrid requires LiteCa, generated audio and at most one consecutive skip")
         key = (v, a, locked, t, h, w)
         if layout is None:
             layout = key
@@ -129,6 +141,10 @@ def main():
         default="original-order",
         help="select a preset in the settings JSON",
     )
+    p.add_argument(
+        "--experiment",
+        help="explicitly add an experimental override from the settings JSON (approximate)",
+    )
     p.add_argument("--config", required=True, type=Path)
     p.add_argument("--index", required=True, type=Path)
     p.add_argument("--native-bin", required=True, type=Path)
@@ -143,6 +159,10 @@ def main():
     )
     p.add_argument(
         "--record", type=Path, help="new JSON file for placement and elapsed times"
+    )
+    p.add_argument(
+        "--require-skip", action="store_true",
+        help="benchmark only, exit on cache fallback or no eligible skips before the tail",
     )
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()

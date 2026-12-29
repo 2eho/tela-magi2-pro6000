@@ -240,11 +240,20 @@ def run(args):
 
     if args.roofline and (not args.native_fp4 or args.expert_group<2 or not 0<args.pcie_gbps<=256 or not 0<args.fp4_tflops<=10000):
         raise ValueError("roofline requires native FP4 group >=2 and positive rate assumptions")
+    if args.liteca_require_skip and (not args.liteca or args.liteca_max_skip <= 0):
+        raise ValueError("require-skip needs --liteca and a positive skip limit")
+    if args.liteca_hybrid and (not args.liteca or args.liteca_max_skip > 1):
+        raise ValueError("hybrid LiteCa requires --liteca and at most one consecutive skip")
+    if args.liteca_step_clock and not args.liteca_hybrid:
+        raise ValueError("LiteCa step clock requires --liteca-hybrid")
+    if not args.liteca_hybrid and args.liteca_audio_mix != 1:
+        raise ValueError("audio mixing requires --liteca-hybrid")
     if args.liteca:
         if not (3 <= args.liteca_warmup <= 8 and 2 <= args.liteca_refresh <= 5
                 and 1 <= args.liteca_rank <= 3 and 0 <= args.liteca_max_skip <= 2
                 and 0 < args.liteca_video_error <= 1 and 0 < args.liteca_audio_error <= 1
-                and 1 <= args.liteca_cache_gib <= 96):
+                and 1 <= args.liteca_cache_gib <= 96
+                and 1 <= args.liteca_tail <= 16 and 0 < args.liteca_audio_mix <= 1):
             raise ValueError("invalid MAGI-2 LiteCa settings")
         if args.video_window_rows or args.sol_attn or args.fp4_attn or args.spectral:
             print("Warning: combining unvalidated cache and attention/spectral approximations.",flush=True)
@@ -270,6 +279,9 @@ def run(args):
     identity = {k:v for k,v in vars(args).items() if k not in ("fn","resume","output","workdir")}
     for key in ("layer_cache", "host_layers", "group_quant"):
         if not identity[key]: identity.pop(key)
+    identity.pop("liteca_require_skip", None)  # Only affects when to abort a benchmark.
+    for key, default in (("liteca_hybrid", False), ("liteca_step_clock", False), ("liteca_tail", 1), ("liteca_audio_mix", 1.0)):
+        if identity[key] == default: identity.pop(key)
     identity["checkpoint"] = checkpoint
     identity["config_sha256"] = hashlib.sha256(Path(args.config).read_bytes()).hexdigest()
     identity["native_binary"] = fingerprint_file(args.native_bin)
@@ -320,7 +332,10 @@ def run(args):
     env["TELA_MAGI2_CACHE_GIB"] = str(args.cache_gib)
     env["TELA_MAGI2_CACHE_RESERVE_GIB"] = str(args.cache_reserve_gib)
     env["TELA_MAGI2_LITECA"] = "1" if args.liteca else "0"
-    for label in ["warmup","refresh","rank","max_skip","video_error","audio_error","cache_gib"]:
+    env["TELA_MAGI2_LITECA_REQUIRE_SKIP"] = "1" if args.liteca_require_skip else "0"
+    env["TELA_MAGI2_LITECA_STEP_CLOCK"] = "1" if args.liteca_step_clock else "0"
+    env["TELA_MAGI2_LITECA_HYBRID"] = "1" if args.liteca_hybrid else "0"
+    for label in ["warmup","refresh","rank","max_skip","video_error","audio_error","cache_gib","tail","audio_mix"]:
         env["TELA_MAGI2_LITECA_"+label.upper()] = str(getattr(args,"liteca_"+label))
     env["TELA_MAGI2_FP4_ATTN"] = "1" if args.fp4_attn else "0"
     env["TELA_MAGI2_ADAPTIVE_ATTN"] = "1" if args.sol_attn else "0"
@@ -433,6 +448,11 @@ def main():
     both.add_argument("--row-chunk", type=int, default=1024)
     both.add_argument("--expert-chunk", type=int, default=1024)
     both.add_argument("--liteca", action="store_true", help="opt-in experimental mHC-aware LiteCa step caching")
+    both.add_argument("--liteca-require-skip", action="store_true", help="benchmark only, fail when no skip is possible")
+    both.add_argument("--liteca-hybrid", action="store_true", help="experimental audio mHC plus last full video velocity, requires --liteca")
+    both.add_argument("--liteca-step-clock", action="store_true", help="hybrid only, use Tela step-index weights for fit and forecast")
+    both.add_argument("--liteca-tail", type=int, default=1, help="number of final full steps")
+    both.add_argument("--liteca-audio-mix", type=float, default=1., help="hybrid audio forecast weight in (0,1]")
     both.add_argument("--liteca-warmup", type=int, default=4, help="full steps used to observe actual mHC gates")
     both.add_argument("--liteca-refresh", type=int, default=3, help="periodic full-anchor interval")
     both.add_argument("--liteca-rank", type=int, default=2, help="number of low-rank gate correction banks")

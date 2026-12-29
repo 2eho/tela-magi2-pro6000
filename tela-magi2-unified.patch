@@ -53,10 +53,10 @@ index c299d9f..e0458f5 100644
    target_compile_definitions(test_fuzz_corpus_replay PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
 diff --git a/native/apps/magi2_forward/main.cpp b/native/apps/magi2_forward/main.cpp
 new file mode 100644
-index 0000000..bcf3de8
+index 0000000..e0b2640
 --- /dev/null
 +++ b/native/apps/magi2_forward/main.cpp
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,234 @@
 +#include "models/magi2/forward.h"
 +#include "core/check.h"
 +#include "core/cuda_raii.h"
@@ -158,12 +158,21 @@ index 0000000..bcf3de8
 +    if(const char* env=std::getenv("TELA_MAGI2_ROW_CHUNK"))options.row_chunk=integer(env,"row chunk");
 +    if(const char* env=std::getenv("TELA_MAGI2_EXPERT_CHUNK"))options.expert_chunk=integer(env,"expert chunk");
 +    if(const char* env=std::getenv("TELA_MAGI2_LITECA"))options.liteca=std::string(env)=="1";
++    if(const char* env=std::getenv("TELA_MAGI2_LITECA_HYBRID"))options.liteca_hybrid=std::string(env)=="1";
++    if(const char* env=std::getenv("TELA_MAGI2_LITECA_STEP_CLOCK"))options.liteca_step_clock=std::string(env)=="1";
++    if(const char* env=std::getenv("TELA_MAGI2_LITECA_TAIL"))options.liteca_tail=integer(env,"LiteCa tail");
++    if(const char* env=std::getenv("TELA_MAGI2_LITECA_AUDIO_MIX"))options.liteca_audio_mix=real(env,"LiteCa audio mix");
 +    if(const char* env=std::getenv("TELA_MAGI2_LITECA_WARMUP"))options.liteca_warmup=integer(env,"LiteCa warmup");
 +    if(const char* env=std::getenv("TELA_MAGI2_LITECA_REFRESH"))options.liteca_refresh=integer(env,"LiteCa refresh");
 +    if(const char* env=std::getenv("TELA_MAGI2_LITECA_RANK"))options.liteca_rank=integer(env,"LiteCa rank");
 +    if(const char* env=std::getenv("TELA_MAGI2_LITECA_MAX_SKIP"))options.liteca_max_skip=integer(env,"LiteCa max skip");
 +    if(const char* env=std::getenv("TELA_MAGI2_LITECA_VIDEO_ERROR"))options.liteca_video_error=real(env,"LiteCa video error");
 +    if(const char* env=std::getenv("TELA_MAGI2_LITECA_AUDIO_ERROR"))options.liteca_audio_error=real(env,"LiteCa audio error");
++    if(const char* env=std::getenv("TELA_MAGI2_LITECA_REQUIRE_SKIP"))options.liteca_require_skip=std::string(env)=="1";
++    if(options.liteca_require_skip&&(!options.liteca||options.liteca_max_skip<=0))
++      throw std::invalid_argument("require-skip needs enabled LiteCa and a positive skip limit");
++    if(options.liteca_hybrid&&!options.liteca)throw std::invalid_argument("hybrid mode requires LiteCa");
++    if(options.liteca_step_clock&&!options.liteca_hybrid)throw std::invalid_argument("LiteCa step clock requires hybrid mode");
 +    if(const char* env=std::getenv("TELA_MAGI2_LITECA_CACHE_GIB")){
 +      const int gib=integer(env,"LiteCa cache GiB");
 +      if(gib<1||gib>96)throw std::runtime_error("LiteCa cache must be 1..96 GiB");
@@ -271,7 +280,8 @@ index 0000000..bcf3de8
 +      CUDA_CHECK(cudaStreamSynchronize(s));
 +      TensorView view{Dtype::f32,{rows,av_width},reinterpret_cast<const std::byte*>(host.data()),host.size()*sizeof(float),0};
 +      std::vector<std::pair<std::string,TensorView>> tensors{{sample?"latents":"velocity",std::move(view)}};
-+      std::vector<std::pair<std::string,std::string>> meta{{"family","magi2"},{"stage",sample?"prepared_sequence_sampler":"single_transformer_forward"},{"compute",options.native_experts_fp4?"nvfp4_experts_experimental":"bf16_experimental"},{"liteca_requested",options.liteca?"mhc_online_experimental":"off"},{"expert_group_size",std::to_string(options.expert_group_size)},{"roofline_requested",options.roofline_streaming?"group_planner":"off"},{"spectral_scale",std::to_string(options.spectral_scale)},{"fp4_attention_requested",options.fp4_attention?"native_nvfp4_gqa":"off"},{"adaptive_attention_requested",options.adaptive_attention?"sol_style_experimental":"off"},{"video_window_rows",std::to_string(options.video_window_rows)},{"dense_compute",options.native_dense_fp4?"nvfp4_when_packed":"bf16"},{"prefetch",options.prefetch_experts?"expert_double_buffer":"off"},{"cache_policy",options.layer_cache?"whole_layers":"frequency"},{"packed_cache_bytes",std::to_string(options.expert_cache_bytes)}};
++      std::vector<std::pair<std::string,std::string>> meta{{"family","magi2"},{"stage",sample?"prepared_sequence_sampler":"single_transformer_forward"},{"compute",options.native_experts_fp4?"nvfp4_experts_experimental":"bf16_experimental"},{"liteca_requested",options.liteca?(options.liteca_hybrid?"audio_mhc_video_hold_experimental":"mhc_online_experimental"):"off"},{"expert_group_size",std::to_string(options.expert_group_size)},{"roofline_requested",options.roofline_streaming?"group_planner":"off"},{"spectral_scale",std::to_string(options.spectral_scale)},{"fp4_attention_requested",options.fp4_attention?"native_nvfp4_gqa":"off"},{"adaptive_attention_requested",options.adaptive_attention?"sol_style_experimental":"off"},{"video_window_rows",std::to_string(options.video_window_rows)},{"dense_compute",options.native_dense_fp4?"nvfp4_when_packed":"bf16"},{"prefetch",options.prefetch_experts?"expert_double_buffer":"off"},{"cache_policy",options.layer_cache?"whole_layers":"frequency"},{"packed_cache_bytes",std::to_string(options.expert_cache_bytes)}};
++      if(options.liteca_step_clock)meta.emplace_back("liteca_clock","step");
 +      if(options.group_quant)meta.emplace_back("group_quant","packed_rows");
 +      write_safetensors(job.dst,tensors,meta);
 +      std::cout<<(sample?"wrote sampled MAGI-2 latents: ":"wrote one MAGI-2 denoiser forward: ")<<job.dst<<'\n';
@@ -1246,15 +1256,16 @@ index 0000000..835b5fd
 +} // namespace tela::models::magi2
 diff --git a/native/src/models/magi2/forward.cu b/native/src/models/magi2/forward.cu
 new file mode 100644
-index 0000000..aa4c0e4
+index 0000000..942e32a
 --- /dev/null
 +++ b/native/src/models/magi2/forward.cu
-@@ -0,0 +1,1682 @@
+@@ -0,0 +1,1692 @@
 +#include "models/magi2/forward.h"
 +#include "models/common/liteca.h"
 +#include "models/common/spectral.h"
 +#include "models/common/spectral_kernels.h"
 +#include "gpu/memory_plan.h"
++#include "core/capacity.h"
 +#include "core/check.h"
 +#include "core/cuda_raii.h"
 +#include "core/safetensors.h"
@@ -2125,7 +2136,7 @@ index 0000000..aa4c0e4
 +    if(planned_group)return;
 +    if(max_group<2||max_group>32||!std::isfinite(pcie)||pcie<=0||
 +       !std::isfinite(tflops)||tflops<=0||!moe_layers)throw std::runtime_error("invalid magi2 roofline assumptions");
-+    std::size_t free{},total{};CUDA_CHECK(cudaMemGetInfo(&free,&total));
++    const auto free=::tela::cuda::device_vram_info().free_bytes;
 +    const std::size_t avail=free>reserve?free-reserve:0;
 +    const auto bank=std::size_t(bank_bytes(d,fdim));
 +    const auto raw=std::size_t(2)*size(2*fdim,d)*9/16;
@@ -2171,7 +2182,7 @@ index 0000000..aa4c0e4
 +    const auto need=bank_bytes(d,fdim);
 +    const auto used_here=layer_used[layer];
 +    if(!need||used_here>=quota||used>=capacity)return admission;
-+    std::size_t free{},total{};CUDA_CHECK(cudaMemGetInfo(&free,&total));
++    const auto free=::tela::cuda::device_vram_info().free_bytes;
 +    if(free<=reserve)return admission;
 +    const auto room=std::min({quota-used_here,capacity-used,std::uint64_t(free)-reserve});
 +    std::vector<std::size_t> candidates;
@@ -2194,8 +2205,7 @@ index 0000000..aa4c0e4
 +    const auto need=bank_bytes(d,fdim);
 +    const auto used_here=layer_used[layer];
 +    if(!admit||used>capacity||need>capacity-used||used_here>quota||need>quota-used_here)return nullptr;
-+    std::size_t free{},total{};
-+    CUDA_CHECK(cudaMemGetInfo(&free,&total));
++    const auto free=::tela::cuda::device_vram_info().free_bytes;
 +    if(free<=reserve||need>free-reserve)return nullptr;
 +    auto slot=std::make_unique<ExpertSlot>(d,fdim,true,true);
 +    auto* ptr=slot.get();
@@ -2240,7 +2250,7 @@ index 0000000..aa4c0e4
 +  if(pair_output&&cache->grouped_output.n<product(size(rows,k),d))
 +    throw std::runtime_error("magi2 grouped output workspace too small");
 +  if(fused&&!pair_output){
-+    std::size_t free{},total{};CUDA_CHECK(cudaMemGetInfo(&free,&total));
++    const auto free=::tela::cuda::device_vram_info().free_bytes;
 +    const auto bytes=product(product(size(rows,k),d),sizeof(B));
 +    if(free<=opts.cache_reserve_bytes||bytes>free-opts.cache_reserve_bytes)fused=false;
 +  }
@@ -2760,12 +2770,16 @@ index 0000000..aa4c0e4
 +      opts.video_window_rows,opts.video_global_stride_tiles,stream);
 +  MagiLiteCa lc(a,initial.rows,counts,per_layer);
 +  for(int i=begin;i<end;++i){
++    if(allow_liteca&&opts.liteca_require_skip&&!lc.skips_run&&
++       (!lc.enabled||i>=end-opts.liteca_tail))
++      throw std::runtime_error("magi2 LiteCa benchmark: no forecast possible, stopping before full tail");
 +    const float tv=i==begin&&first_video_time>=0.f?first_video_time:shifted_time(i,a.inference_steps,a.video_shift);
 +    const float ta=shifted_time(i,a.inference_steps,a.audio_shift);
 +    sampling_times<<<grids(time.n),k_threads,0,stream>>>(time.get(),initial.valid,
 +      a.time_channel_dim,counts.video_rows,counts.audio_rows,counts.locked_video_rows,tv,ta,time.n);launch_check();
 +    forward_impl(a,ws,current,vel.get(),stream,per_layer,&cache,
 +      (opts.video_window_rows||opts.adaptive_attention||opts.fp4_attention)?&tiles:nullptr,per_layer.liteca?&lc:nullptr,i);
++    if(per_layer.liteca_hybrid)lc.prepare_hybrid(stream);
 +    const auto update=size(counts.video_rows+counts.audio_rows,width);
 +    const float dv=tv-shifted_time(i+1,a.inference_steps,a.video_shift);
 +    const float da=ta-shifted_time(i+1,a.inference_steps,a.audio_shift);
@@ -2853,6 +2867,12 @@ index 0000000..aa4c0e4
 +  const int width=std::max(a.video_channels,a.audio_channels);
 +  const auto n=size(initial.rows,width);
 +  if(output!=initial.latents)CUDA_CHECK(cudaMemcpyAsync(output,initial.latents,n*sizeof(float),cudaMemcpyDeviceToDevice,stream));
++  if(opts.liteca_require_skip&&(!opts.liteca||opts.liteca_max_skip<=0||opts.start_step>=a.inference_steps))
++    throw std::invalid_argument("require-skip needs enabled LiteCa and remaining sampler steps");
++  if(opts.liteca_step_clock&&!opts.liteca_hybrid)
++    throw std::invalid_argument("LiteCa step clock requires hybrid mode");
++  if(opts.liteca_hybrid&&(!opts.liteca||counts.audio_rows<=0||opts.liteca_max_skip>1))
++    throw std::invalid_argument("hybrid LiteCa requires generated audio and at most one consecutive skip");
 +  stage_resident_layers(a,ws,opts,cache,initial.rows);
 +  int start=opts.start_step;float aligned=-1.f;
 +  if(opts.spectral_scale!=0.f){
@@ -2934,10 +2954,10 @@ index 0000000..aa4c0e4
 +} // namespace tela::models::magi2
 diff --git a/native/src/models/magi2/forward.h b/native/src/models/magi2/forward.h
 new file mode 100644
-index 0000000..352582b
+index 0000000..b80b6ea
 --- /dev/null
 +++ b/native/src/models/magi2/forward.h
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,105 @@
 +#pragma once
 +#include "models/magi2/contract.h"
 +#include <cuda_runtime_api.h>
@@ -2995,6 +3015,11 @@ index 0000000..352582b
 +
 +  // Experimental MAGI-2 mHC-aware adaptation of Tela LiteCa. Opt-in only.
 +  bool liteca=false;
++  bool liteca_require_skip=false; // Benchmark-only. Fail instead of completing a no-skip run.
++  bool liteca_hybrid=false;  // Keep hidden-state corrections for audio only, reuse last full video velocity.
++  bool liteca_step_clock=false; // Shared Tela step weights for hybrid fitting and prediction.
++  int liteca_tail=1;        // Always compute at least the final step.
++  float liteca_audio_mix=1.f; // Contribution of the audio forecast in hybrid mode.
 +  int liteca_warmup=4;  // observe real full steps before constructing gate basis
 +  int liteca_refresh=3; // maximum scheduled interval between full steps
 +  int liteca_rank=2;    // 1..3 aggregate correction banks
@@ -3040,14 +3065,18 @@ index 0000000..352582b
 +} // namespace tela::models::magi2
 diff --git a/native/src/models/magi2/liteca_impl.cuh b/native/src/models/magi2/liteca_impl.cuh
 new file mode 100644
-index 0000000..5f63cf4
+index 0000000..88542e2
 --- /dev/null
 +++ b/native/src/models/magi2/liteca_impl.cuh
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,362 @@
 +// Included by forward.cu after the CUDA/device and model helpers.
 +// MAGI-2 adaptation of Tela's LiteCa: online low-rank gate-trajectory basis,
 +// exact full-anchor residuals, aggregate mHC correction banks, bounded
 +// residual extrapolation and output-space TTC. Not the H3 AdaLN adapter.
++__global__ void liteca_damp_audio(float* prediction,const float* last,std::size_t n,float mix){
++  for(std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=std::size_t(blockDim.x)*gridDim.x)
++    prediction[i]=fmaf(mix,prediction[i]-last[i],last[i]);
++}
 +struct MagiLiteCa {
 +  struct Anchor {
 +    int step=-1;
@@ -3073,32 +3102,58 @@ index 0000000..5f63cf4
 +  Device<B> compact_in,compact_out;
 +  std::array<Anchor,2> history;
 +
++  std::uint64_t cache_bytes(int k)const{
++    // Per rank and element, each of two BF16 bank slots takes 2 bytes. The FP32 accumulator takes 4.
++    const auto latent=size(rows,std::max(arch.video_channels,arch.audio_channels));
++    return std::uint64_t(elems)*(std::uint64_t(k)*8+8)
++          +std::uint64_t(latent)*8+std::uint64_t(feature_dim)*(k+1)*4;
++  }
++  bool fits(std::uint64_t need,std::size_t free)const{
++    return need<=opts.liteca_cache_bytes&&free>opts.cache_reserve_bytes&&need<=free-opts.cache_reserve_bytes;
++  }
 +  MagiLiteCa(const ArchConfig& a,int n,SampleCounts c,const ForwardOptions& o)
 +      :arch(a),opts(o),counts(c),rows(n),wide(a.hidden*4),
 +       active_rows(c.video_rows-c.locked_video_rows+c.audio_rows),
 +       feature_dim(a.layers*2*2*20),enabled(o.liteca) {
 +    video_begin=c.locked_video_rows;video_count=c.video_rows-c.locked_video_rows;audio_count=c.audio_rows;
 +    if(!enabled)return;
++    if(o.liteca_hybrid){
++      video_count=0;active_rows=audio_count;
++    }
++    if(o.liteca_tail<1||o.liteca_tail>a.inference_steps||
++       !std::isfinite(o.liteca_audio_mix)||o.liteca_audio_mix<=0||o.liteca_audio_mix>1||
++       (!o.liteca_hybrid&&o.liteca_audio_mix!=1.f))
++      throw std::runtime_error("magi2 LiteCa: invalid tail or audio mix");
 +    if(o.liteca_rank<1||o.liteca_rank>3||o.liteca_warmup<3||o.liteca_warmup>8||
 +       o.liteca_refresh<2||o.liteca_refresh>5||o.liteca_max_skip<0||o.liteca_max_skip>2||
 +       !std::isfinite(o.liteca_video_error)||!std::isfinite(o.liteca_audio_error)||
 +       o.liteca_video_error<=0||o.liteca_audio_error<=0||o.liteca_video_error>1||o.liteca_audio_error>1)
 +      throw std::runtime_error("magi2 LiteCa: invalid rank/warmup/refresh/skip/error setting");
-+    if(a.inference_steps<liteca::k_min_steps||a.inference_steps-o.start_step<o.liteca_warmup+3||!active_rows||!o.liteca_max_skip){
++    if(a.inference_steps<liteca::k_min_steps||
++       a.inference_steps-o.start_step<o.liteca_warmup+4+o.liteca_tail||!active_rows||!o.liteca_max_skip){
 +      enabled=false;std::fprintf(stderr,"magi2 LiteCa: insufficient remaining steps, using full forwards\n");return;
 +    }
 +    schedule=liteca::default_schedule(a.inference_steps);
 +    schedule.warmup=o.start_step+o.liteca_warmup+2;
 +    schedule.refresh=o.liteca_refresh;schedule.k_rank=o.liteca_rank;
 +    elems=size(active_rows,wide);
++    const auto free=::tela::cuda::device_vram_info().free_bytes;
++    if(!fits(cache_bytes(1),free)){
++      std::fprintf(stderr,"magi2 LiteCa preflight: rank 1 needs %.3f GiB, free %.3f GiB, reserve %.3f GiB\n",
++                   double(cache_bytes(1))/(1ull<<30),double(free)/(1ull<<30),double(opts.cache_reserve_bytes)/(1ull<<30));
++      disable("minimum rank does not fit");return;
++    }
 +    stats=Device<float>(feature_dim);gate_stats.resize(feature_dim);
 +    coeff.fill(1.0);
 +  }
-+  void disable(const char* why){
++  void release_history(){
 +    enabled=false;ready=false;guard_ok=false;forecast_ready=false;
 +    compact_in=Device<B>();compact_out=Device<B>();stats=Device<float>();weights=Device<float>();accum=Device<float>();
 +    predicted=Device<float>();last_velocity=Device<float>();
 +    for(auto& h:history){h.residual=Device<B>();h.banks=Device<B>();h.step=-1;}
++  }
++  void disable(const char* why){
++    release_history();
 +    std::fprintf(stderr,"magi2 LiteCa disabled: %s; continuing full forwards\n",why);
 +  }
 +  LiteCaRecord record(int module)const{
@@ -3127,6 +3182,9 @@ index 0000000..5f63cf4
 +    }
 +    return out;
 +  }
++  void prepare_hybrid(S s){
++    if(enabled&&!ready&&gate_samples.size()>=size(opts.liteca_warmup,feature_dim))init_basis(s);
++  }
 +  void init_basis(S s){
 +    mean.assign(feature_dim,0.0);
 +    const int n=int(gate_samples.size()/feature_dim);
@@ -3138,10 +3196,11 @@ index 0000000..5f63cf4
 +    // accumulators, two BF16 residual+bank histories, compact I/O, velocity
 +    // guards and tiny metadata; leave the same VRAM reserve as expert cache.
 +    const auto latent=size(rows,std::max(arch.video_channels,arch.audio_channels));
-+    const auto need=std::uint64_t(elems)*(std::uint64_t(rank)*4+std::uint64_t(rank+1)*4+4)
-+                    +std::uint64_t(latent)*8+std::uint64_t(feature_dim)*(rank+1)*4;
-+    std::size_t free{},total{};CUDA_CHECK(cudaMemGetInfo(&free,&total));
-+    if(need>opts.liteca_cache_bytes||free<=opts.cache_reserve_bytes||need>free-opts.cache_reserve_bytes){
++    const auto need=cache_bytes(rank);
++    const auto free=::tela::cuda::device_vram_info().free_bytes;
++    std::fprintf(stderr,"magi2 LiteCa admission: need %.3f GiB, free %.3f GiB, reserve %.3f GiB, hybrid=%d\n",
++                 double(need)/(1ull<<30),double(free)/(1ull<<30),double(opts.cache_reserve_bytes)/(1ull<<30),int(opts.liteca_hybrid));
++    if(!fits(need,free)){
 +      disable("compact cache exceeds configured capacity/free-VRAM reserve");return;
 +    }
 +    try{
@@ -3161,12 +3220,10 @@ index 0000000..5f63cf4
 +    std::fprintf(stderr,"magi2 LiteCa gate basis ready rank=%d, active rows=%d, cache %.2f GiB\n",
 +                 rank,active_rows,double(need)/(1ull<<30));
 +  }
-+  // Use the real shifted Euler clock for each modality, rather than
-+  // assuming the video and audio denoising trajectories have equal intervals.
-+  // Tela's step-index extrapolation gives a fallback/check for bad schedules.
 +  std::array<double,2> forecast_weights(const std::array<const Anchor*,2>& h,int step,int m)const{
 +    const int steps[]{h[0]->step,h[1]->step};
 +    const auto nominal=liteca::forecast_weights(std::span<const int>(steps,2),step);
++    if(opts.liteca_step_clock)return nominal;
 +    const double shift=m?arch.audio_shift:arch.video_shift;
 +    auto tau=[&](int i){const double t=1.0-double(i)/arch.inference_steps;return shift*t/(1.0+(shift-1.0)*t);};
 +    const double denom=tau(steps[1])-tau(steps[0]);
@@ -3225,6 +3282,11 @@ index 0000000..5f63cf4
 +  std::array<double,2> errors(const float* candidate,const float* target,S s)const;
 +  bool begin(const Safetensors& ws,const B* states,const Groups& g,float* out,int step,S s){
 +    if(!enabled)return false;
++    if((opts.liteca_hybrid||opts.liteca_tail>1)&&step>=arch.inference_steps-opts.liteca_tail){
++      // No future step can use the history. Drop it before attention and MoE.
++      release_history();
++      return false;
++    }
 +    audio_begin=g.len[0];
 +    if(video_begin+video_count>g.len[0]||audio_count>g.len[1])throw std::runtime_error("magi2 LiteCa row layout mismatch");
 +    forecast_ready=false;
@@ -3233,6 +3295,18 @@ index 0000000..5f63cf4
 +    forecast_ready=forecast(step,s);
 +    if(forecast_ready){
 +      project(ws,compact_out.get(),predicted.get(),s);
++      if(opts.liteca_hybrid){
++        const int stride=std::max(arch.video_channels,arch.audio_channels);
++        const auto begin=size(counts.locked_video_rows,stride);
++        const auto end=size(counts.video_rows,stride);
++        if(begin<end)CUDA_CHECK(cudaMemcpyAsync(predicted.get()+begin,last_velocity.get()+begin,
++            (end-begin)*sizeof(float),cudaMemcpyDeviceToDevice,s));
++        if(opts.liteca_audio_mix<1.f){
++          const auto n=size(audio_count,stride);
++          liteca_damp_audio<<<grids(n),k_threads,0,s>>>(predicted.get()+end,last_velocity.get()+end,n,opts.liteca_audio_mix);
++          launch_check();
++        }
++      }
 +      const bool scheduled=liteca::is_anchor_step(step,arch.inference_steps,schedule);
 +      if(!scheduled&&guard_ok&&forecast_ratio<=2.5&&consecutive<opts.liteca_max_skip){
 +        // Last real velocity bounds sudden changes; no blind multi-step reuse.
@@ -3306,7 +3380,7 @@ index 0000000..5f63cf4
 +    }
 +    if(!ready){
 +      gate_samples.insert(gate_samples.end(),gate_stats.begin(),gate_stats.end());
-+      if(gate_samples.size()>=size(opts.liteca_warmup,feature_dim))init_basis(s);
++      if(!opts.liteca_hybrid&&gate_samples.size()>=size(opts.liteca_warmup,feature_dim))init_basis(s);
 +      return; // bank basis cannot be retroactively applied to earlier anchors
 +    }
 +    if(forecast_ready){
@@ -3351,7 +3425,7 @@ index 0000000..5f63cf4
 +  std::array<double,2> out{};
 +  for(int m=0;m<2;++m){
 +    double diff=0,ref=0;for(int j=0;j<blocks;++j){diff+=h[m*blocks+j].x;ref+=h[m*blocks+j].y;}
-+    const auto n=m?size(audio_count,arch.audio_channels):size(video_count,arch.video_channels);
++    const auto n=m?size(audio_count,arch.audio_channels):size(counts.video_rows-counts.locked_video_rows,arch.video_channels);
 +    out[m]=n?std::sqrt(diff/(ref+1e-12*double(n))):0.0;
 +    if(!std::isfinite(out[m]))out[m]=std::numeric_limits<double>::infinity();
 +  }
@@ -3873,22 +3947,16 @@ index 0000000..53616ac
 +MAGI-2 comparison was eight RTX PRO 6000s, not a single card.
 diff --git a/native/tools/magi2/LITECA.md b/native/tools/magi2/LITECA.md
 new file mode 100644
-index 0000000..5ad8db3
+index 0000000..5d3ea4e
 --- /dev/null
 +++ b/native/tools/magi2/LITECA.md
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,122 @@
 +# MAGI-2 mHC-aware LiteCa (experimental, optional)
 +
-+This is a real model-specific **source implementation** inside the Tela
-+MAGI-2 native backend, not the pre-existing H3 AdaLN adapter renamed. It
-+reuses Tela's existing LiteCa PCA/Gram factorization, anchor selection,
-+residual reconstruction kernels, RMS Jacobian, and bounded ridge correction.
-+The method is adapted to MAGI-2's observed token-dependent hyperconnections,
-+so it is not a claim of exact equivalence to the original paper or H3.
-+
-+No compilation, unit/GPU test, generation, quality or timing measurement
-+has been done for this revision (per user request). Default is **OFF**,
-+including the pro6000 profile. Full native inference remains the fallback.
++See the [current LiteCa guide](../../../../LITECA.md) for the hybrid
++profiles, timing method, memory checks and single-card measurements.
++This file describes the original full-history algorithm. Both paths
++are experimental and disabled by default.
 +
 +## Algorithm
 +
@@ -4470,10 +4538,10 @@ index 0000000..5ba12c5
 +official Tela/Sand.ai release.
 diff --git a/native/tools/magi2/bridge.py b/native/tools/magi2/bridge.py
 new file mode 100755
-index 0000000..a603a33
+index 0000000..8e0958d
 --- /dev/null
 +++ b/native/tools/magi2/bridge.py
-@@ -0,0 +1,464 @@
+@@ -0,0 +1,484 @@
 +#!/usr/bin/env python3
 +"""Transitional IO bridge: upstream encoders/codecs, Tela native denoiser.
 +
@@ -4716,11 +4784,20 @@ index 0000000..a603a33
 +
 +    if args.roofline and (not args.native_fp4 or args.expert_group<2 or not 0<args.pcie_gbps<=256 or not 0<args.fp4_tflops<=10000):
 +        raise ValueError("roofline requires native FP4 group >=2 and positive rate assumptions")
++    if args.liteca_require_skip and (not args.liteca or args.liteca_max_skip <= 0):
++        raise ValueError("require-skip needs --liteca and a positive skip limit")
++    if args.liteca_hybrid and (not args.liteca or args.liteca_max_skip > 1):
++        raise ValueError("hybrid LiteCa requires --liteca and at most one consecutive skip")
++    if args.liteca_step_clock and not args.liteca_hybrid:
++        raise ValueError("LiteCa step clock requires --liteca-hybrid")
++    if not args.liteca_hybrid and args.liteca_audio_mix != 1:
++        raise ValueError("audio mixing requires --liteca-hybrid")
 +    if args.liteca:
 +        if not (3 <= args.liteca_warmup <= 8 and 2 <= args.liteca_refresh <= 5
 +                and 1 <= args.liteca_rank <= 3 and 0 <= args.liteca_max_skip <= 2
 +                and 0 < args.liteca_video_error <= 1 and 0 < args.liteca_audio_error <= 1
-+                and 1 <= args.liteca_cache_gib <= 96):
++                and 1 <= args.liteca_cache_gib <= 96
++                and 1 <= args.liteca_tail <= 16 and 0 < args.liteca_audio_mix <= 1):
 +            raise ValueError("invalid MAGI-2 LiteCa settings")
 +        if args.video_window_rows or args.sol_attn or args.fp4_attn or args.spectral:
 +            print("Warning: combining unvalidated cache and attention/spectral approximations.",flush=True)
@@ -4746,6 +4823,9 @@ index 0000000..a603a33
 +    identity = {k:v for k,v in vars(args).items() if k not in ("fn","resume","output","workdir")}
 +    for key in ("layer_cache", "host_layers", "group_quant"):
 +        if not identity[key]: identity.pop(key)
++    identity.pop("liteca_require_skip", None)  # Only affects when to abort a benchmark.
++    for key, default in (("liteca_hybrid", False), ("liteca_step_clock", False), ("liteca_tail", 1), ("liteca_audio_mix", 1.0)):
++        if identity[key] == default: identity.pop(key)
 +    identity["checkpoint"] = checkpoint
 +    identity["config_sha256"] = hashlib.sha256(Path(args.config).read_bytes()).hexdigest()
 +    identity["native_binary"] = fingerprint_file(args.native_bin)
@@ -4796,7 +4876,10 @@ index 0000000..a603a33
 +    env["TELA_MAGI2_CACHE_GIB"] = str(args.cache_gib)
 +    env["TELA_MAGI2_CACHE_RESERVE_GIB"] = str(args.cache_reserve_gib)
 +    env["TELA_MAGI2_LITECA"] = "1" if args.liteca else "0"
-+    for label in ["warmup","refresh","rank","max_skip","video_error","audio_error","cache_gib"]:
++    env["TELA_MAGI2_LITECA_REQUIRE_SKIP"] = "1" if args.liteca_require_skip else "0"
++    env["TELA_MAGI2_LITECA_STEP_CLOCK"] = "1" if args.liteca_step_clock else "0"
++    env["TELA_MAGI2_LITECA_HYBRID"] = "1" if args.liteca_hybrid else "0"
++    for label in ["warmup","refresh","rank","max_skip","video_error","audio_error","cache_gib","tail","audio_mix"]:
 +        env["TELA_MAGI2_LITECA_"+label.upper()] = str(getattr(args,"liteca_"+label))
 +    env["TELA_MAGI2_FP4_ATTN"] = "1" if args.fp4_attn else "0"
 +    env["TELA_MAGI2_ADAPTIVE_ATTN"] = "1" if args.sol_attn else "0"
@@ -4909,6 +4992,11 @@ index 0000000..a603a33
 +    both.add_argument("--row-chunk", type=int, default=1024)
 +    both.add_argument("--expert-chunk", type=int, default=1024)
 +    both.add_argument("--liteca", action="store_true", help="opt-in experimental mHC-aware LiteCa step caching")
++    both.add_argument("--liteca-require-skip", action="store_true", help="benchmark only, fail when no skip is possible")
++    both.add_argument("--liteca-hybrid", action="store_true", help="experimental audio mHC plus last full video velocity, requires --liteca")
++    both.add_argument("--liteca-step-clock", action="store_true", help="hybrid only, use Tela step-index weights for fit and forecast")
++    both.add_argument("--liteca-tail", type=int, default=1, help="number of final full steps")
++    both.add_argument("--liteca-audio-mix", type=float, default=1., help="hybrid audio forecast weight in (0,1]")
 +    both.add_argument("--liteca-warmup", type=int, default=4, help="full steps used to observe actual mHC gates")
 +    both.add_argument("--liteca-refresh", type=int, default=3, help="periodic full-anchor interval")
 +    both.add_argument("--liteca-rank", type=int, default=2, help="number of low-rank gate correction banks")
@@ -5360,10 +5448,10 @@ index 0000000..c233010
 +    sys.exit(main())
 diff --git a/native/tools/magi2/pro6000.json b/native/tools/magi2/pro6000.json
 new file mode 100644
-index 0000000..a0a13b9
+index 0000000..c298beb
 --- /dev/null
 +++ b/native/tools/magi2/pro6000.json
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,21 @@
 +{
 +  "host_layers": 23,
 +  "base": {
@@ -5374,6 +5462,11 @@ index 0000000..a0a13b9
 +    "DENSE_FP4": 1,
 +    "PREFETCH": 1
 +  },
++  "experimental": {
++    "hybrid-trial": { "LITECA": 1, "LITECA_HYBRID": 1, "LITECA_RANK": 2, "LITECA_AUDIO_MIX": 0.50, "LITECA_AUDIO_ERROR": 0.20, "LITECA_TAIL": 5 },
++    "hybrid-tail2": { "LITECA": 1, "LITECA_HYBRID": 1, "LITECA_RANK": 2, "LITECA_AUDIO_MIX": 0.50, "LITECA_AUDIO_ERROR": 0.20, "LITECA_TAIL": 2 },
++    "hybrid-step2": {"LITECA": 1, "LITECA_HYBRID": 1, "LITECA_RANK": 2, "LITECA_AUDIO_MIX": 0.5, "LITECA_AUDIO_ERROR": 0.2, "LITECA_TAIL": 2, "LITECA_STEP_CLOCK": 1}
++  },
 +  "presets": {
 +    "original-order": { "EXPERT_GROUP": 16, "EXPERT_CHUNK": 256, "ROW_CHUNK": 1024, "FUSED_EXPERT_IO": 0, "GROUP_QUANT": 0 },
 +    "fast": { "EXPERT_GROUP": 32, "EXPERT_CHUNK": 1024, "ROW_CHUNK": 4096, "FUSED_EXPERT_IO": 1, "GROUP_QUANT": 0 },
@@ -5382,10 +5475,10 @@ index 0000000..a0a13b9
 +}
 diff --git a/native/tools/magi2/resident.py b/native/tools/magi2/resident.py
 new file mode 100644
-index 0000000..28a06dd
+index 0000000..400a56e
 --- /dev/null
 +++ b/native/tools/magi2/resident.py
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,191 @@
 +"""Run prepared MAGI-2 jobs serially with one NVFP4 weight load on Linux."""
 +
 +import argparse
@@ -5403,6 +5496,14 @@ index 0000000..28a06dd
 +def build(args):
 +    profile = json.loads(args.settings.read_text())
 +    values = {**profile["base"], **profile["presets"][args.preset]}
++    if args.experiment:
++        values.update(profile["experimental"][args.experiment])
++    if values.get("LITECA_STEP_CLOCK") and not values.get("LITECA_HYBRID"):
++        raise ValueError("LiteCa step clock requires hybrid mode")
++    if args.require_skip:
++        if not values.get("LITECA") or values.get("LITECA_MAX_SKIP", 1) <= 0:
++            raise ValueError("--require-skip needs enabled LiteCa with a positive skip limit")
++        values["LITECA_REQUIRE_SKIP"] = 1
 +    if not all(
 +        re.fullmatch("[A-Z][A-Z_0-9]*", k)
 +        and type(v) in (int, float)
@@ -5480,6 +5581,10 @@ index 0000000..28a06dd
 +            or valid > int(m["rows"])
 +        ):
 +            raise ValueError(f"invalid geometry in {src}")
++        if values.get("LITECA_HYBRID") and (
++            not a or not values.get("LITECA") or values.get("LITECA_MAX_SKIP", 1) > 1
++        ):
++            raise ValueError("hybrid requires LiteCa, generated audio and at most one consecutive skip")
 +        key = (v, a, locked, t, h, w)
 +        if layout is None:
 +            layout = key
@@ -5517,6 +5622,10 @@ index 0000000..28a06dd
 +        default="original-order",
 +        help="select a preset in the settings JSON",
 +    )
++    p.add_argument(
++        "--experiment",
++        help="explicitly add an experimental override from the settings JSON (approximate)",
++    )
 +    p.add_argument("--config", required=True, type=Path)
 +    p.add_argument("--index", required=True, type=Path)
 +    p.add_argument("--native-bin", required=True, type=Path)
@@ -5531,6 +5640,10 @@ index 0000000..28a06dd
 +    )
 +    p.add_argument(
 +        "--record", type=Path, help="new JSON file for placement and elapsed times"
++    )
++    p.add_argument(
++        "--require-skip", action="store_true",
++        help="benchmark only, exit on cache fallback or no eligible skips before the tail",
 +    )
 +    p.add_argument("--dry-run", action="store_true")
 +    args = p.parse_args()
@@ -5588,10 +5701,10 @@ index 0000000..f8f60a0
 +fi
 diff --git a/native/tools/magi2/test_resident.py b/native/tools/magi2/test_resident.py
 new file mode 100644
-index 0000000..f84e36f
+index 0000000..3ffb157
 --- /dev/null
 +++ b/native/tools/magi2/test_resident.py
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,275 @@
 +"""CPU contract tests for the opt-in MAGI-2 Linux host placement helper."""
 +
 +import json
@@ -5801,6 +5914,52 @@ index 0000000..f84e36f
 +        self.assertEqual(plan["command"][-4], "--next")
 +        self.assertIn("suffix", plan["command"])
 +        self.assertFalse(self.out.exists())
++
++    def test_experimental_cache_is_explicit(self):
++        r = self.launch("--preset", "grouped", "--experiment", "hybrid-trial")
++        self.assertEqual(r.returncode, 0, r.stderr)
++        opts = json.loads(r.stdout)["sampler"]
++        self.assertEqual(opts["TELA_MAGI2_LITECA"], "1")
++        self.assertEqual(opts["TELA_MAGI2_LITECA_HYBRID"], "1")
++        self.assertEqual(opts["TELA_MAGI2_GROUP_QUANT"], "1")
++        self.assertEqual(opts["TELA_MAGI2_CACHE_GIB"], "88")
++        self.assertAlmostEqual(float(opts["TELA_MAGI2_LITECA_AUDIO_ERROR"]), 0.2)
++        self.assertNotEqual(self.launch("--experiment", "no-such-mode").returncode, 0)
++
++    def test_tail_is_the_only_difference(self):
++        def options(name):
++            r = self.launch("--preset", "grouped", "--experiment", name)
++            self.assertEqual(r.returncode, 0, r.stderr)
++            return json.loads(r.stdout)["sampler"]
++        a, b = options("hybrid-trial"), options("hybrid-tail2")
++        self.assertEqual(a.pop("TELA_MAGI2_LITECA_TAIL"), "5")
++        self.assertEqual(b.pop("TELA_MAGI2_LITECA_TAIL"), "2")
++        self.assertEqual(a, b)
++
++    def test_step_clock_is_the_only_change(self):
++        plans = []
++        for name in ("hybrid-tail2", "hybrid-step2"):
++            r = self.launch("--preset", "grouped", "--experiment", name)
++            self.assertEqual(r.returncode, 0, r.stderr)
++            plans.append(json.loads(r.stdout)["sampler"])
++        self.assertEqual(plans[1].pop("TELA_MAGI2_LITECA_STEP_CLOCK"), "1")
++        self.assertEqual(*plans)
++
++    def test_skip_guard_is_benchmark_only(self):
++        self.assertNotEqual(self.launch("--require-skip").returncode, 0)
++        r = self.launch("--experiment", "hybrid-trial", "--require-skip")
++        self.assertEqual(r.returncode, 0, r.stderr)
++        self.assertEqual(json.loads(r.stdout)["sampler"]["TELA_MAGI2_LITECA_REQUIRE_SKIP"], "1")
++
++    def test_hybrid_requires_audio(self):
++        path = self.a / "manifest.json"
++        manifest = json.loads(path.read_text())
++        manifest["audio_rows"] = 0
++        path.write_text(json.dumps(manifest))
++        self.assertEqual(self.launch().returncode, 0)
++        r = self.launch("--experiment", "hybrid-trial")
++        self.assertNotEqual(r.returncode, 0)
++        self.assertIn("generated audio", r.stderr)
 +
 +    def test_invalid_output(self):
 +        for args in (("--record", self.out), ("--job", self.b, self.out)):

@@ -99,12 +99,21 @@ int main(int argc,char** argv){
     if(const char* env=std::getenv("TELA_MAGI2_ROW_CHUNK"))options.row_chunk=integer(env,"row chunk");
     if(const char* env=std::getenv("TELA_MAGI2_EXPERT_CHUNK"))options.expert_chunk=integer(env,"expert chunk");
     if(const char* env=std::getenv("TELA_MAGI2_LITECA"))options.liteca=std::string(env)=="1";
+    if(const char* env=std::getenv("TELA_MAGI2_LITECA_HYBRID"))options.liteca_hybrid=std::string(env)=="1";
+    if(const char* env=std::getenv("TELA_MAGI2_LITECA_STEP_CLOCK"))options.liteca_step_clock=std::string(env)=="1";
+    if(const char* env=std::getenv("TELA_MAGI2_LITECA_TAIL"))options.liteca_tail=integer(env,"LiteCa tail");
+    if(const char* env=std::getenv("TELA_MAGI2_LITECA_AUDIO_MIX"))options.liteca_audio_mix=real(env,"LiteCa audio mix");
     if(const char* env=std::getenv("TELA_MAGI2_LITECA_WARMUP"))options.liteca_warmup=integer(env,"LiteCa warmup");
     if(const char* env=std::getenv("TELA_MAGI2_LITECA_REFRESH"))options.liteca_refresh=integer(env,"LiteCa refresh");
     if(const char* env=std::getenv("TELA_MAGI2_LITECA_RANK"))options.liteca_rank=integer(env,"LiteCa rank");
     if(const char* env=std::getenv("TELA_MAGI2_LITECA_MAX_SKIP"))options.liteca_max_skip=integer(env,"LiteCa max skip");
     if(const char* env=std::getenv("TELA_MAGI2_LITECA_VIDEO_ERROR"))options.liteca_video_error=real(env,"LiteCa video error");
     if(const char* env=std::getenv("TELA_MAGI2_LITECA_AUDIO_ERROR"))options.liteca_audio_error=real(env,"LiteCa audio error");
+    if(const char* env=std::getenv("TELA_MAGI2_LITECA_REQUIRE_SKIP"))options.liteca_require_skip=std::string(env)=="1";
+    if(options.liteca_require_skip&&(!options.liteca||options.liteca_max_skip<=0))
+      throw std::invalid_argument("require-skip needs enabled LiteCa and a positive skip limit");
+    if(options.liteca_hybrid&&!options.liteca)throw std::invalid_argument("hybrid mode requires LiteCa");
+    if(options.liteca_step_clock&&!options.liteca_hybrid)throw std::invalid_argument("LiteCa step clock requires hybrid mode");
     if(const char* env=std::getenv("TELA_MAGI2_LITECA_CACHE_GIB")){
       const int gib=integer(env,"LiteCa cache GiB");
       if(gib<1||gib>96)throw std::runtime_error("LiteCa cache must be 1..96 GiB");
@@ -212,7 +221,8 @@ int main(int argc,char** argv){
       CUDA_CHECK(cudaStreamSynchronize(s));
       TensorView view{Dtype::f32,{rows,av_width},reinterpret_cast<const std::byte*>(host.data()),host.size()*sizeof(float),0};
       std::vector<std::pair<std::string,TensorView>> tensors{{sample?"latents":"velocity",std::move(view)}};
-      std::vector<std::pair<std::string,std::string>> meta{{"family","magi2"},{"stage",sample?"prepared_sequence_sampler":"single_transformer_forward"},{"compute",options.native_experts_fp4?"nvfp4_experts_experimental":"bf16_experimental"},{"liteca_requested",options.liteca?"mhc_online_experimental":"off"},{"expert_group_size",std::to_string(options.expert_group_size)},{"roofline_requested",options.roofline_streaming?"group_planner":"off"},{"spectral_scale",std::to_string(options.spectral_scale)},{"fp4_attention_requested",options.fp4_attention?"native_nvfp4_gqa":"off"},{"adaptive_attention_requested",options.adaptive_attention?"sol_style_experimental":"off"},{"video_window_rows",std::to_string(options.video_window_rows)},{"dense_compute",options.native_dense_fp4?"nvfp4_when_packed":"bf16"},{"prefetch",options.prefetch_experts?"expert_double_buffer":"off"},{"cache_policy",options.layer_cache?"whole_layers":"frequency"},{"packed_cache_bytes",std::to_string(options.expert_cache_bytes)}};
+      std::vector<std::pair<std::string,std::string>> meta{{"family","magi2"},{"stage",sample?"prepared_sequence_sampler":"single_transformer_forward"},{"compute",options.native_experts_fp4?"nvfp4_experts_experimental":"bf16_experimental"},{"liteca_requested",options.liteca?(options.liteca_hybrid?"audio_mhc_video_hold_experimental":"mhc_online_experimental"):"off"},{"expert_group_size",std::to_string(options.expert_group_size)},{"roofline_requested",options.roofline_streaming?"group_planner":"off"},{"spectral_scale",std::to_string(options.spectral_scale)},{"fp4_attention_requested",options.fp4_attention?"native_nvfp4_gqa":"off"},{"adaptive_attention_requested",options.adaptive_attention?"sol_style_experimental":"off"},{"video_window_rows",std::to_string(options.video_window_rows)},{"dense_compute",options.native_dense_fp4?"nvfp4_when_packed":"bf16"},{"prefetch",options.prefetch_experts?"expert_double_buffer":"off"},{"cache_policy",options.layer_cache?"whole_layers":"frequency"},{"packed_cache_bytes",std::to_string(options.expert_cache_bytes)}};
+      if(options.liteca_step_clock)meta.emplace_back("liteca_clock","step");
       if(options.group_quant)meta.emplace_back("group_quant","packed_rows");
       write_safetensors(job.dst,tensors,meta);
       std::cout<<(sample?"wrote sampled MAGI-2 latents: ":"wrote one MAGI-2 denoiser forward: ")<<job.dst<<'\n';

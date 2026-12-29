@@ -3,6 +3,7 @@
 #include "models/common/spectral.h"
 #include "models/common/spectral_kernels.h"
 #include "gpu/memory_plan.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/safetensors.h"
@@ -873,7 +874,7 @@ struct NativeCache {
     if(planned_group)return;
     if(max_group<2||max_group>32||!std::isfinite(pcie)||pcie<=0||
        !std::isfinite(tflops)||tflops<=0||!moe_layers)throw std::runtime_error("invalid magi2 roofline assumptions");
-    std::size_t free{},total{};CUDA_CHECK(cudaMemGetInfo(&free,&total));
+    const auto free=::tela::cuda::device_vram_info().free_bytes;
     const std::size_t avail=free>reserve?free-reserve:0;
     const auto bank=std::size_t(bank_bytes(d,fdim));
     const auto raw=std::size_t(2)*size(2*fdim,d)*9/16;
@@ -919,7 +920,7 @@ struct NativeCache {
     const auto need=bank_bytes(d,fdim);
     const auto used_here=layer_used[layer];
     if(!need||used_here>=quota||used>=capacity)return admission;
-    std::size_t free{},total{};CUDA_CHECK(cudaMemGetInfo(&free,&total));
+    const auto free=::tela::cuda::device_vram_info().free_bytes;
     if(free<=reserve)return admission;
     const auto room=std::min({quota-used_here,capacity-used,std::uint64_t(free)-reserve});
     std::vector<std::size_t> candidates;
@@ -942,8 +943,7 @@ struct NativeCache {
     const auto need=bank_bytes(d,fdim);
     const auto used_here=layer_used[layer];
     if(!admit||used>capacity||need>capacity-used||used_here>quota||need>quota-used_here)return nullptr;
-    std::size_t free{},total{};
-    CUDA_CHECK(cudaMemGetInfo(&free,&total));
+    const auto free=::tela::cuda::device_vram_info().free_bytes;
     if(free<=reserve||need>free-reserve)return nullptr;
     auto slot=std::make_unique<ExpertSlot>(d,fdim,true,true);
     auto* ptr=slot.get();
@@ -988,7 +988,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
   if(pair_output&&cache->grouped_output.n<product(size(rows,k),d))
     throw std::runtime_error("magi2 grouped output workspace too small");
   if(fused&&!pair_output){
-    std::size_t free{},total{};CUDA_CHECK(cudaMemGetInfo(&free,&total));
+    const auto free=::tela::cuda::device_vram_info().free_bytes;
     const auto bytes=product(product(size(rows,k),d),sizeof(B));
     if(free<=opts.cache_reserve_bytes||bytes>free-opts.cache_reserve_bytes)fused=false;
   }
@@ -1508,12 +1508,16 @@ void sample_range(const ArchConfig& a,const Safetensors& ws,const ForwardInput& 
       opts.video_window_rows,opts.video_global_stride_tiles,stream);
   MagiLiteCa lc(a,initial.rows,counts,per_layer);
   for(int i=begin;i<end;++i){
+    if(allow_liteca&&opts.liteca_require_skip&&!lc.skips_run&&
+       (!lc.enabled||i>=end-opts.liteca_tail))
+      throw std::runtime_error("magi2 LiteCa benchmark: no forecast possible, stopping before full tail");
     const float tv=i==begin&&first_video_time>=0.f?first_video_time:shifted_time(i,a.inference_steps,a.video_shift);
     const float ta=shifted_time(i,a.inference_steps,a.audio_shift);
     sampling_times<<<grids(time.n),k_threads,0,stream>>>(time.get(),initial.valid,
       a.time_channel_dim,counts.video_rows,counts.audio_rows,counts.locked_video_rows,tv,ta,time.n);launch_check();
     forward_impl(a,ws,current,vel.get(),stream,per_layer,&cache,
       (opts.video_window_rows||opts.adaptive_attention||opts.fp4_attention)?&tiles:nullptr,per_layer.liteca?&lc:nullptr,i);
+    if(per_layer.liteca_hybrid)lc.prepare_hybrid(stream);
     const auto update=size(counts.video_rows+counts.audio_rows,width);
     const float dv=tv-shifted_time(i+1,a.inference_steps,a.video_shift);
     const float da=ta-shifted_time(i+1,a.inference_steps,a.audio_shift);
@@ -1601,6 +1605,12 @@ static void run_sample(const ArchConfig& a,const Safetensors& ws,const ForwardIn
   const int width=std::max(a.video_channels,a.audio_channels);
   const auto n=size(initial.rows,width);
   if(output!=initial.latents)CUDA_CHECK(cudaMemcpyAsync(output,initial.latents,n*sizeof(float),cudaMemcpyDeviceToDevice,stream));
+  if(opts.liteca_require_skip&&(!opts.liteca||opts.liteca_max_skip<=0||opts.start_step>=a.inference_steps))
+    throw std::invalid_argument("require-skip needs enabled LiteCa and remaining sampler steps");
+  if(opts.liteca_step_clock&&!opts.liteca_hybrid)
+    throw std::invalid_argument("LiteCa step clock requires hybrid mode");
+  if(opts.liteca_hybrid&&(!opts.liteca||counts.audio_rows<=0||opts.liteca_max_skip>1))
+    throw std::invalid_argument("hybrid LiteCa requires generated audio and at most one consecutive skip");
   stage_resident_layers(a,ws,opts,cache,initial.rows);
   int start=opts.start_step;float aligned=-1.f;
   if(opts.spectral_scale!=0.f){

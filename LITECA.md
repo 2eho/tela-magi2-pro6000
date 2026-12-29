@@ -5,10 +5,105 @@ adapts Tela's LiteCa PCA/Gram factorization, anchor selection, residual
 reconstruction, RMS Jacobian and bounded ridge correction to the model's
 token-dependent hyperconnections. The H3 adapter uses different gates.
 
-LiteCa is **off by default**, including in the `pro6000` profile. Its GPU
-performance and quality are unverified. The fallback computes the full step.
+LiteCa is **off by default**, including in the `pro6000` profile.
+Use the full run as the reference when measuring a new input.
 
-## Algorithm
+## Single-GPU hybrid mode
+
+Start with the [prepared jobs example](G4-482B.md) in `tela/`.
+For the step-index experiment, pass these flags to `native/tools/magi2/resident.py`.
+
+```bash
+--preset grouped --placement suffix --experiment hybrid-step2
+```
+
+For a single `bridge.py run`, add the following to the grouped settings
+in that guide. Use separate work directories for the full and approximate runs.
+
+```bash
+--liteca --liteca-hybrid --liteca-step-clock --liteca-tail 2 \
+--liteca-audio-mix 0.5 --liteca-audio-error 0.20
+```
+
+All three hybrid profiles in [pro6000.json](tela/native/tools/magi2/pro6000.json)
+require generated audio. They keep the two-anchor, rank-2 mHC correction
+history for the 224 audio rows in the tested layout. During a skip the
+sampler mixes the predicted audio velocity equally with the previous full
+velocity and reuses the last full velocity for video. The original Euler
+updates still run for both streams. The final steps run in full.
+
+The first four full evaluations learn the basis. Two more populate the
+history and a seventh checks the forecast. The next eligible step may skip
+only when both observed errors pass, at most once in a row. The experimental
+audio threshold is **0.20**. Ordinary LiteCa retains **0.10**. The video
+threshold remains **0.15**. These thresholds apply to velocity estimates
+at full steps. They cannot bound final latent drift or perceptual quality.
+
+- `hybrid-trial` keeps the final five steps full.
+- `hybrid-tail2` keeps the final two steps full.
+- `hybrid-step2` keeps that tail and uses [Tela’s two-anchor step weights](https://github.com/sfumato-ai/tela/blob/29c3e3c409b9ad035fcbc46abf983beafbc3ade6/native/src/models/common/liteca.cpp#L483-L490) for both fitting and forecasting. It leaves the original shifted audio and video integration schedules intact.
+
+The history budget for the tested hybrid layout was **0.137 GiB**.
+A separate five-layer probe at the same resolution required **14.98 GiB**
+for full rank-2 history. This would displace expert layers on the 96 GB card.
+Free memory is checked before warmup and again after selecting the live rank.
+Insufficient memory disables caching. The optional `--require-skip` flag
+on `resident.py` stops a benchmark if the cache falls back before the first
+skip or if it reaches the protected tail without a skip. The bridge spelling
+is `--liteca-require-skip`. Omit it for ordinary jobs.
+
+### Controlled comparison
+
+One prepared 848 × 480 input, 65 frames, seed 42, 40 layers and 16 Euler
+updates. The runs below started with weights already resident, saved step
+checkpoints and used the same prepared noise and conditioning. Times end
+at the last synchronized step. Drift is the relative L2 difference from
+the full run over generated rows in the final latent tensor.
+
+| Experiment | Full forwards | Skipped steps | Seconds | Video drift | Audio drift |
+|---|---:|---|---:|---:|---:|
+| Full | 16 | none | 243.79 | 0 | 0 |
+| hybrid-trial | 14 | 8, 11 | 213.54 | 8.68% | 3.62% |
+| hybrid-tail2 | 13 | 8, 11, 14 | 198.52 | 8.85% | 4.13% |
+| hybrid-step2 | 13 | 8, 11, 14 | 198.18 | 8.21% | 4.13% |
+
+The step-index run saved 45.62 s against the full run. The 0.34 s gap
+between the two shortest runs is too small to establish a speed difference.
+See [timings and observed guards](benchmarks/g4-liteca.csv). Reuse varies by
+input. No visual or listening comparison was performed for these runs.
+
+### Standalone binary
+
+The independent CUDA build used the same input and one two-item process
+without step checkpoints. The first item took **514.66 s** through step
+16. The host placement took another **265.02 s**. The second
+item took **197.93 s**, measured between the two step-16 events.
+Both items skipped steps 8, 11 and 14 and matched the step-index probe
+bit for bit in the output tensor. Peak GPU memory was 93.20 GiB.
+The process read 93.67 GiB through the first step and
+0.00001 GiB more through the end of the second sample.
+The small read occurred as item two began. Both items recorded zero
+additional reads during steps 2 through 16.
+
+The CSV labels the preloaded diagnostic runs `resident-probe` and the
+ordinary binaries `standalone`. Step 1 includes the time from process
+creation or the prior item’s final step. An empty guard column means no
+prediction was compared at that step. Guard errors measure velocity at a
+full evaluation, while the table above measures the final latent tensor.
+
+From the repository root, compare your own paired sampler outputs for
+the same prepared input. Use a matching manifest and FP32 output files.
+
+```bash
+uv run benchmarks/compare_latents.py prepared/manifest.json full.safetensors hybrid.safetensors
+uv run --with numpy --with safetensors python -m unittest benchmarks.test_compare_latents
+```
+
+The tool checks locked video, video padding and remaining rows separately.
+A zero reference norm produces a null relative error. The comparison tool
+cannot establish that different runs used the same noise or conditioning.
+
+## Full-history algorithm
 
 MAGI-2's four-stream residual state at each attention/MLP branch evolves as:
 
@@ -72,7 +167,7 @@ The default disabled path retains its original mHC post kernel specialization
 and no LiteCa buffer allocation. The original native FP4/MoE and streaming
 code remains usable with or without this option.
 
-## Use
+## Full-history options
 
 Start with the [deployment example](DEPLOYMENT.md#example-run-for-the-pro-6000-profile) and add the following flags.
 
@@ -104,14 +199,13 @@ forecast steps, and number of full transformer executions skipped. If guards
 never pass, all 16 steps can run in full plus cache bookkeeping overhead.
 Enabling this mode does not promise a specific number of skips or speedup.
 
-## Storage and limitations
+## Full-history storage and resume
 
 For the approximate 848×480/5.2 s example, the generated sequence is around
 27k video rows plus audio. Width is 4×6144 elements. Rank-2 history and scratch
 estimate: (N \times 24576 \times 24) bytes, about 15 GiB (plus small
 metadata and projection scratch). This is an estimate, not peak VRAM. It may
-reduce the resident expert cache budget. The original LiteCa compression
-results are properties of its tested models, not measurements of this fork.
+reduce the resident expert cache budget. The hybrid profiles above have a separate, smaller history.
 
 Step checkpoints save latents only; on resume this online cache discards its
 old basis/history and warms up again, or uses full forwards if too few steps

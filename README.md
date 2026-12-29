@@ -8,6 +8,8 @@ An independent C++20 and CUDA research backend targeting **one NVIDIA RTX PRO 60
 
 Use [the measured configuration](G4-482B.md) with `--preset grouped --placement suffix`. The comparison used one input, full attention and no step skipping. It covers sampling only. The two backends use different expert arithmetic. Output quality, encoding and decoding need separate evaluation. Model weights and codecs are external. [Step timings](benchmarks/g4-native.csv) · [Method and limits](G4-482B.md#同卡实测)
 
+**Optional [LiteCa hybrid](LITECA.md)** reduced repeat sampling from 243.48 s to **197.93 s** on the same input. It skipped three transformer evaluations and changed the output. Final relative L2 drift was 8.21% for video and 4.13% for audio. This approximation is disabled by default.
+
 > [!IMPORTANT]
 > **Source available under the original licenses.** The [Tela BUSL-1.1](LICENSE) limits production use. For covered MAGI materials and outputs, the [MAGI Model Community License v1.0](MAGI2_LICENSE.txt) requires prior written authorization for commercial use and restricts training or improving other AI models. Sections III, IV, V.2, VI and Annex 1 apply, including redistribution and acceptable-use rules. See [NOTICE](NOTICE). This independent project has no official affiliation with Sfumato AI or Sand AI.
 

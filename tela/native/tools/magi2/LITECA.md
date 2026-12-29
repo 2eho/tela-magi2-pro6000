@@ -1,15 +1,9 @@
 # MAGI-2 mHC-aware LiteCa (experimental, optional)
 
-This is a real model-specific **source implementation** inside the Tela
-MAGI-2 native backend, not the pre-existing H3 AdaLN adapter renamed. It
-reuses Tela's existing LiteCa PCA/Gram factorization, anchor selection,
-residual reconstruction kernels, RMS Jacobian, and bounded ridge correction.
-The method is adapted to MAGI-2's observed token-dependent hyperconnections,
-so it is not a claim of exact equivalence to the original paper or H3.
-
-No compilation, unit/GPU test, generation, quality or timing measurement
-has been done for this revision (per user request). Default is **OFF**,
-including the pro6000 profile. Full native inference remains the fallback.
+See the [current LiteCa guide](../../../../LITECA.md) for the hybrid
+profiles, timing method, memory checks and single-card measurements.
+This file describes the original full-history algorithm. Both paths
+are experimental and disabled by default.
 
 ## Algorithm
 
