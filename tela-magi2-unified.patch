@@ -807,24 +807,21 @@ index a77e04d..cb8f3b4 100644
                       const SwiGLUBranch* branches = nullptr, int branch_count = 0);
 diff --git a/native/src/kernels/linear/nvfp4_expert.h b/native/src/kernels/linear/nvfp4_expert.h
 new file mode 100644
-index 0000000..ad0188b
+index 0000000..061ed14
 --- /dev/null
 +++ b/native/src/kernels/linear/nvfp4_expert.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,19 @@
 +#pragma once
 +
 +#include "kernels/linear/linear.h"
 +
 +namespace tela::linear::nvfp4 {
 +
-+// Specializations for the two packed expert inputs. Other widths keep the
-+// ordinary gather, activation and quantization path.
 +inline constexpr int k_gather_cols = 512;
 +inline constexpr int k_swiglu7_cols = 2048;
 +enum class ExpertInput { gather, swiglu7 };
 +
-+// map[row].x is a valid input token or -1 for a padding row. The SwiGLU
-+// input consists of contiguous [gate, up] rows in the packed order.
++// Row layout: map.x indexes a token or -1 for padding. SwiGLU reads packed [gate, up].
 +Coded quantize_expert_rows(ExpertInput op, const __nv_bfloat16* src, const int2* map,
 +                           int rows, void* memory, cudaStream_t stream);
 +
@@ -835,18 +832,16 @@ index 0000000..ad0188b
 +}  // namespace tela::linear::nvfp4
 diff --git a/native/src/kernels/linear/nvfp4_expert_120a.cu b/native/src/kernels/linear/nvfp4_expert_120a.cu
 new file mode 100644
-index 0000000..6f56a50
+index 0000000..5540801
 --- /dev/null
 +++ b/native/src/kernels/linear/nvfp4_expert_120a.cu
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,61 @@
 +#include "kernels/linear/nvfp4_expert.h"
 +#include "kernels/linear/nvfp4_quant_common.cuh"
 +
 +namespace tela::linear::nvfp4::detail {
 +namespace {
 +
-+// One thread supplies exactly one 16-value block to Tela's ordinary 4/6
-+// scale search. Row scales remain independent, including padding rows.
 +template<bool Gate, int Cols>
 +__global__ void __launch_bounds__(Cols / k_block_elems)
 +    expert_rows_kernel(const __nv_bfloat16* __restrict__ src, const int2* __restrict__ map,
@@ -867,7 +862,7 @@ index 0000000..6f56a50
 +      float up[16];
 +      load_block16<false>(Input::plain, src, nullptr, nullptr, row, Cols + block * 16,
 +                          width, policy, up);
-+      // Keep the explicit BF16 rounding point from the unfused path.
++      // Preserve BF16 rounding before scale selection for bit parity.
 +#pragma unroll
 +      for (int i = 0; i < 16; ++i) {
 +        const float g = fminf(v[i], 7.f);
@@ -1055,12 +1050,11 @@ index 362ac86..f780e77 100644
  }
 diff --git a/native/src/models/magi2/attention_prefetch.cuh b/native/src/models/magi2/attention_prefetch.cuh
 new file mode 100644
-index 0000000..eec4439
+index 0000000..d4152f7
 --- /dev/null
 +++ b/native/src/models/magi2/attention_prefetch.cuh
-@@ -0,0 +1,70 @@
-+// Each group already has one pair of events. The banks it protects can
-+// share one allocation and do not need individual events.
+@@ -0,0 +1,66 @@
++// One event pair protects every bank in a group.
 +struct PackedBanks {
 +  Device<std::uint8_t> storage;
 +  std::vector<ExpertSlot> slots;
@@ -1078,8 +1072,7 @@ index 0000000..eec4439
 +  }
 +};
 +
-+// Route counts depend on attention. Only speculate on weights, never on
-+// routes. A complete head prefix makes the staged index equal to the bank ID.
++// Staging complete heads keeps the slot index equal to the bank ID.
 +class AttentionPrefetch {
 + public:
 +  AttentionPrefetch(const ArchConfig& arch, const ForwardOptions& opts, NativeCache& cache)
@@ -1097,8 +1090,6 @@ index 0000000..eec4439
 +    const ExpertBank gu(ws, prefix + "W_gate_up", banks, 2 * f, d);
 +    const ExpertBank dw(ws, prefix + "W_down", banks, d, f);
 +    const auto copy = cache_.copy_stream.get();
-+    // The preceding layer drained both streams before returning. Enqueue
-+    // the same repack operations as a routed load on the same copy stream.
 +    auto& slots = banks_.slots;
 +    for (std::size_t j = 0; j < slots.size();) {
 +      fresh_.clear();
@@ -1115,7 +1106,7 @@ index 0000000..eec4439
 +  }
 +
 +  ~AttentionPrefetch() {
-+    // Also cover exceptions between attention submission and routed_experts.
++    // Fence the copy stream before destroying staged banks on exceptions.
 +    cache_.uploader->drain();
 +    gpu::drain_teardown(cache_.copy_stream.get());
 +    cache_.staging.reset();
@@ -1477,12 +1468,11 @@ index 0000000..835b5fd
 +} // namespace tela::models::magi2
 diff --git a/native/src/models/magi2/descriptor_upload.cuh b/native/src/models/magi2/descriptor_upload.cuh
 new file mode 100644
-index 0000000..bf9c501
+index 0000000..5a3f221
 --- /dev/null
 +++ b/native/src/models/magi2/descriptor_upload.cuh
-@@ -0,0 +1,41 @@
-+// The number of rounds is data dependent. Keep source bytes alive for the
-+// entire layer on both streams. The small slab is reused after their drains.
+@@ -0,0 +1,39 @@
++// Both streams must drain before reset() to avoid a DMA race with the next layer.
 +class DescriptorUpload {
 + public:
 +  void reset() noexcept {
@@ -1503,7 +1493,6 @@ index 0000000..bf9c501
 +      item = slab_->data() + offset_;
 +      offset_ += (bytes + 15) & ~std::size_t(15);
 +    } else {
-+      // Never recycle an in-flight descriptor even for unusual group sizes.
 +      overflow_.push_back(std::make_unique<std::byte[]>(bytes));
 +      item = overflow_.back().get();
 +    }
@@ -1524,10 +1513,10 @@ index 0000000..bf9c501
 +};
 diff --git a/native/src/models/magi2/expert_plan.h b/native/src/models/magi2/expert_plan.h
 new file mode 100644
-index 0000000..d9ef742
+index 0000000..681d1bb
 --- /dev/null
 +++ b/native/src/models/magi2/expert_plan.h
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,49 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -1555,9 +1544,7 @@ index 0000000..d9ef742
 +  int n, base, padded;
 +};
 +
-+// Each packed row has its own scales. Give a busy expert the unused space
-+// of its neighbours while retaining one descriptor per expert and round.
-+// Fixed-stride gather/scatter still needs a separate chunk for each expert.
++// Only the packed layout allows one expert to borrow unused rows from another.
 +inline int next_expert_round(std::span<ExpertSpan> remaining, std::span<ExpertRows> jobs,
 +                             int chunk, bool packed) {
 +  if (remaining.size() > jobs.size() || jobs.empty() || jobs.size() > 32 || chunk < 1 ||
@@ -1581,10 +1568,10 @@ index 0000000..d9ef742
 +}  // namespace tela::models::magi2
 diff --git a/native/src/models/magi2/forward.cu b/native/src/models/magi2/forward.cu
 new file mode 100644
-index 0000000..aab90fd
+index 0000000..6206b5f
 --- /dev/null
 +++ b/native/src/models/magi2/forward.cu
-@@ -0,0 +1,1761 @@
+@@ -0,0 +1,1760 @@
 +#include "models/magi2/forward.h"
 +#include "models/magi2/expert_plan.h"
 +#include "models/common/liteca.h"
@@ -2184,8 +2171,7 @@ index 0000000..aab90fd
 +  Device<B> q(size(rows,qcols)),k(size(rows,kcols)),v(size(rows,kcols));
 +  unpack_qkv<<<dim3(unsigned(rows),unsigned(qh+2*kh)),128,0,s>>>(qkv.get(),qn.get(),kn.get(),rope,perm,
 +      q.get(),k.get(),v.get(),qh,kh,pairs,rows,ng,g.len[0],g.len[1]);launch_check();
-+  // Unpack has consumed QKV on this stream. Its allocation fits the smaller
-+  // attention result, including zeroes for rows outside the valid prefix.
++  // QKV aliasing is safe after unpack on the same stream.
 +  B* seq=qkv.get();
 +  CUDA_CHECK(cudaMemsetAsync(seq,0,q.n*sizeof(B),s));
 +  flash::Args args{};
@@ -2206,7 +2192,7 @@ index 0000000..aab90fd
 +  }else if(tiles){args.tile_offsets=tiles->offsets.get();args.tile_indices=tiles->indices.get();}
 +  if(!(tiles&&adaptive&&adaptive->fp4_attention&&tiles->video_rows>tiles->locked_rows))flash::attend(args,s);
 +  stage_experts();
-+  // Flash is the last reader of Q. Reuse it for the permuted output.
++  // Flash must finish reading Q before permutation overwrites it.
 +  gate_reorder<<<grids(q.n),k_threads,0,s>>>(seq,gate.get(),perm,q.get(),qh,d,q.n);launch_check();
 +  group_linear(ws,p+"linear_proj.weight",g,ng,q.get(),out,qcols,c,s,native_dense,chunk);
 +}

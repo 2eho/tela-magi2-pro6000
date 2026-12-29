@@ -7,17 +7,17 @@
  native/src/kernels/flash/flash.cu              |  145 +-
  native/src/kernels/flash/flash.h               |   14 +
  native/src/kernels/linear/linear.h             |    7 +
- native/src/kernels/linear/nvfp4_expert.h       |   22 +
- native/src/kernels/linear/nvfp4_expert_120a.cu |   63 +
+ native/src/kernels/linear/nvfp4_expert.h       |   19 +
+ native/src/kernels/linear/nvfp4_expert_120a.cu |   61 +
  native/src/kernels/linear/nvfp4_gemm_120a.cu   |   46 +-
  native/src/kernels/linear/nvfp4_internal.h     |    2 +
  native/src/kernels/linear/nvfp4_quant.cu       |   31 +
- native/src/models/magi2/attention_prefetch.cuh |   70 +
+ native/src/models/magi2/attention_prefetch.cuh |   66 +
  native/src/models/magi2/contract.cpp           |  259 ++++
  native/src/models/magi2/contract.h             |   75 +
- native/src/models/magi2/descriptor_upload.cuh  |   41 +
- native/src/models/magi2/expert_plan.h          |   51 +
- native/src/models/magi2/forward.cu             | 1761 ++++++++++++++++++++++++
+ native/src/models/magi2/descriptor_upload.cuh  |   39 +
+ native/src/models/magi2/expert_plan.h          |   49 +
+ native/src/models/magi2/forward.cu             | 1760 ++++++++++++++++++++++++
  native/src/models/magi2/forward.h              |  108 ++
  native/src/models/magi2/liteca_impl.cuh        |  446 ++++++
  native/src/models/magi2/packed_io.cuh          |   52 +
@@ -39,4 +39,4 @@
  native/tools/magi2/sampling_steps.py           |   39 +
  native/tools/magi2/test_host.sh                |   23 +
  native/tools/magi2/test_resident.py            |  493 +++++++
- 41 files changed, 6613 insertions(+), 25 deletions(-)
+ 41 files changed, 6599 insertions(+), 25 deletions(-)
