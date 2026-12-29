@@ -25,9 +25,7 @@ struct ExpertRows {
   int n, base, padded;
 };
 
-// Each packed row has its own scales. Give a busy expert the unused space
-// of its neighbours while retaining one descriptor per expert and round.
-// Fixed-stride gather/scatter still needs a separate chunk for each expert.
+// Only the packed layout allows one expert to borrow unused rows from another.
 inline int next_expert_round(std::span<ExpertSpan> remaining, std::span<ExpertRows> jobs,
                              int chunk, bool packed) {
   if (remaining.size() > jobs.size() || jobs.empty() || jobs.size() > 32 || chunk < 1 ||

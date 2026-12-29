@@ -1,5 +1,4 @@
-// Each group already has one pair of events. The banks it protects can
-// share one allocation and do not need individual events.
+// One event pair protects every bank in a group.
 struct PackedBanks {
   Device<std::uint8_t> storage;
   std::vector<ExpertSlot> slots;
@@ -17,8 +16,7 @@ struct PackedBanks {
   }
 };
 
-// Route counts depend on attention. Only speculate on weights, never on
-// routes. A complete head prefix makes the staged index equal to the bank ID.
+// Staging complete heads keeps the slot index equal to the bank ID.
 class AttentionPrefetch {
  public:
   AttentionPrefetch(const ArchConfig& arch, const ForwardOptions& opts, NativeCache& cache)
@@ -36,8 +34,6 @@ class AttentionPrefetch {
     const ExpertBank gu(ws, prefix + "W_gate_up", banks, 2 * f, d);
     const ExpertBank dw(ws, prefix + "W_down", banks, d, f);
     const auto copy = cache_.copy_stream.get();
-    // The preceding layer drained both streams before returning. Enqueue
-    // the same repack operations as a routed load on the same copy stream.
     auto& slots = banks_.slots;
     for (std::size_t j = 0; j < slots.size();) {
       fresh_.clear();
@@ -54,7 +50,7 @@ class AttentionPrefetch {
   }
 
   ~AttentionPrefetch() {
-    // Also cover exceptions between attention submission and routed_experts.
+    // Fence the copy stream before destroying staged banks on exceptions.
     cache_.uploader->drain();
     gpu::drain_teardown(cache_.copy_stream.get());
     cache_.staging.reset();

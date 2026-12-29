@@ -1,5 +1,4 @@
-// The number of rounds is data dependent. Keep source bytes alive for the
-// entire layer on both streams. The small slab is reused after their drains.
+// Both streams must drain before reset() to avoid a DMA race with the next layer.
 class DescriptorUpload {
  public:
   void reset() noexcept {
@@ -20,7 +19,6 @@ class DescriptorUpload {
       item = slab_->data() + offset_;
       offset_ += (bytes + 15) & ~std::size_t(15);
     } else {
-      // Never recycle an in-flight descriptor even for unusual group sizes.
       overflow_.push_back(std::make_unique<std::byte[]>(bytes));
       item = overflow_.back().get();
     }

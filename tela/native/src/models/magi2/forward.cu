@@ -597,8 +597,7 @@ void attention(const ArchConfig& a,const Safetensors& ws,const std::string& p,co
   Device<B> q(size(rows,qcols)),k(size(rows,kcols)),v(size(rows,kcols));
   unpack_qkv<<<dim3(unsigned(rows),unsigned(qh+2*kh)),128,0,s>>>(qkv.get(),qn.get(),kn.get(),rope,perm,
       q.get(),k.get(),v.get(),qh,kh,pairs,rows,ng,g.len[0],g.len[1]);launch_check();
-  // Unpack has consumed QKV on this stream. Its allocation fits the smaller
-  // attention result, including zeroes for rows outside the valid prefix.
+  // QKV aliasing is safe after unpack on the same stream.
   B* seq=qkv.get();
   CUDA_CHECK(cudaMemsetAsync(seq,0,q.n*sizeof(B),s));
   flash::Args args{};
@@ -619,7 +618,7 @@ void attention(const ArchConfig& a,const Safetensors& ws,const std::string& p,co
   }else if(tiles){args.tile_offsets=tiles->offsets.get();args.tile_indices=tiles->indices.get();}
   if(!(tiles&&adaptive&&adaptive->fp4_attention&&tiles->video_rows>tiles->locked_rows))flash::attend(args,s);
   stage_experts();
-  // Flash is the last reader of Q. Reuse it for the permuted output.
+  // Flash must finish reading Q before permutation overwrites it.
   gate_reorder<<<grids(q.n),k_threads,0,s>>>(seq,gate.get(),perm,q.get(),qh,d,q.n);launch_check();
   group_linear(ws,p+"linear_proj.weight",g,ng,q.get(),out,qcols,c,s,native_dense,chunk);
 }

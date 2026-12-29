@@ -4,8 +4,6 @@
 namespace tela::linear::nvfp4::detail {
 namespace {
 
-// One thread supplies exactly one 16-value block to Tela's ordinary 4/6
-// scale search. Row scales remain independent, including padding rows.
 template<bool Gate, int Cols>
 __global__ void __launch_bounds__(Cols / k_block_elems)
     expert_rows_kernel(const __nv_bfloat16* __restrict__ src, const int2* __restrict__ map,
@@ -26,7 +24,7 @@ __global__ void __launch_bounds__(Cols / k_block_elems)
       float up[16];
       load_block16<false>(Input::plain, src, nullptr, nullptr, row, Cols + block * 16,
                           width, policy, up);
-      // Keep the explicit BF16 rounding point from the unfused path.
+      // Preserve BF16 rounding before scale selection for bit parity.
 #pragma unroll
       for (int i = 0; i < 16; ++i) {
         const float g = fminf(v[i], 7.f);
