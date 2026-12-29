@@ -29,6 +29,8 @@ python3 -B native/tools/magi2/resident.py \
 
 ## 速度优先
 
+96 GB 单卡可选 [`--preset speed-96g --placement suffix`](G4-SPEED-96G.md)。下文旧版的样片和耗时均保留原始参数与计时口径。
+
 使用 `--preset speed --placement suffix` 时不要同时传入 `--experiment`。如果要连续处理多条同布局、同步数任务，把它们作为多组 `--job` 一起传入，避免每条重复加载权重。
 
 `speed` 展开为 `grouped-av` 和 `av-speed`。这项实验采用 3 步预热、3 步刷新间隔，允许连续预测两步，最后两步全算。视频和音频预测误差门限分别放宽到 0.30 和 0.45，音频按 0.5 混合。预测步仍更新采样状态，实际跳过的计算由预测误差检查决定。没有启用降分辨率的 Spectral Tracing。

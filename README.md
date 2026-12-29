@@ -4,6 +4,10 @@
 
 An independent C++20 and CUDA research backend targeting **one NVIDIA RTX PRO 6000 Blackwell with 96 GB of VRAM**. The key question is how to run a transformer whose packed NVFP4 checkpoint alone occupies about 272 GB. The implementation streams groups of experts to the GPU and keeps selected weights resident across denoising steps.
 
+## 25 steps on 96 GB
+
+The [`speed-96g` preset and native kernel changes](G4-SPEED-96G.md) took **208.61 s** on the same input used below. Two warm runs of the previous `speed` build averaged **224.14 s**. That saved **15.53 s (6.93%)** with identical final tensor values. The comparison uses preloaded weights, one tuned run and the same 14 full evaluations and 11 LiteCa predictions. [All five runs](benchmarks/g4-96g-runs.csv) · [Per-step data](benchmarks/g4-96g-steps.csv).
+
 ## 25 and 40 step samples
 
 **New jobs default to 25 steps** in [resident.py](tela/native/tools/magi2/resident.py) and [bridge.py run](tela/native/tools/magi2/bridge.py). Pass `--steps 40` for the longer schedule, `--steps 16` for the earlier benchmark or `--steps config` to use the input JSON unchanged. The [default step count](tela/native/tools/magi2/pro6000.json) is independent of the acceleration preset.
