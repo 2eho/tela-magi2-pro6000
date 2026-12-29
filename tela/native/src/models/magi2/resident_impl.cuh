@@ -109,14 +109,14 @@ void stage_resident_layers(const ArchConfig& a, const Safetensors& ws,
       slots.emplace_back(d, f, base, base + gu_bytes);
       fresh.emplace_back(j, &slots.back());
       if (fresh.size() == std::size_t(batch) || j + 1 == banks) {
-        cache.dma_bytes += io.load(gu, dw, fresh, s, cache.uploader.get());
+        cache.dma_bytes += io.load(gu, dw, fresh, s, cache.uploader.get(), cache.staging);
         ++cache.dma_batches;
         fresh.clear();
       }
     }
     cache.uploader->drain();
     gpu::sync_setup(s);
-    io.pending.clear();
+    cache.staging.reset();
     // Only discard packed bank pages. Dense weights are still needed.
     for (const TensorView* t : {gu.packed, gu.scales, dw.packed, dw.scales})
       ws.advise_dontneed(t->data, t->bytes);

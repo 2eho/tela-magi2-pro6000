@@ -34,7 +34,7 @@ class AttentionPrefetch {
         fresh_.emplace_back(j, &slots_[j]);
         ++j;
       }
-      cache_.dma_bytes += cache_.batch_io->load(gu, dw, fresh_, copy, cache_.uploader.get());
+      cache_.dma_bytes += cache_.batch_io->load(gu, dw, fresh_, copy, cache_.uploader.get(), cache_.staging);
       ++cache_.dma_batches;
     }
     ready_.record(copy);
@@ -46,7 +46,7 @@ class AttentionPrefetch {
     // Also cover exceptions between attention submission and routed_experts.
     cache_.uploader->drain();
     gpu::drain_teardown(cache_.copy_stream.get());
-    cache_.batch_io->pending.clear();
+    cache_.staging.reset();
   }
 
  private:

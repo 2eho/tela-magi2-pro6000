@@ -38,7 +38,7 @@ namespace tela::models::magi2 {
 namespace {
 using B = __nv_bfloat16;
 using S = cudaStream_t;
-constexpr int k_threads=256, k_streams=4, k_mhc_logits=24;
+constexpr int k_threads=256;
 std::size_t product(std::size_t a,std::size_t b) {
   if (a && b>std::numeric_limits<std::size_t>::max()/a) throw std::overflow_error("magi2 tensor size overflow");
   return a*b;
@@ -817,19 +817,20 @@ __global__ void repack_native_batch(const RepackJob* jobs,int count){
   }
   if(i0==0)*job.global=job.gs;
 }
+#include "models/magi2/descriptor_upload.cuh"
 struct BatchIo {
   int max_jobs;
   std::size_t q_stride,sc_stride;
   Device<std::uint8_t> q,sc;
   Device<RepackJob> descriptors;
-  std::vector<std::unique_ptr<std::vector<RepackJob>>> pending;
   BatchIo(int batch,int d,int f):max_jobs(2*batch),q_stride(size(2*f,d)/2),
       sc_stride(size(2*f,d)/16),q(product(q_stride,max_jobs)),sc(product(sc_stride,max_jobs)),descriptors(max_jobs){}
   std::uint64_t load(const ExpertBank& gu,const ExpertBank& dw,
-                    const std::vector<std::pair<std::size_t,ExpertSlot*>>& fresh,S s,PinnedUploader* uploader){
+                    const std::vector<std::pair<std::size_t,ExpertSlot*>>& fresh,S s,PinnedUploader* uploader,
+                    DescriptorUpload& staging){
     if(fresh.empty())return 0;
-    if(fresh.size()*2>std::size_t(max_jobs))throw std::runtime_error("magi2 batched IO overflow");
-    auto list=std::make_unique<std::vector<RepackJob>>(max_jobs);
+    std::array<RepackJob,64> list{};
+    if(fresh.size()*2>std::size_t(max_jobs)||descriptors.n>list.size())throw std::runtime_error("magi2 batched IO overflow");
     std::vector<DevCopy> copies;copies.reserve(fresh.size()*4);
     int j=0;std::uint64_t bytes=0;
     // Compact each matrix separately so consecutive expert IDs are contiguous
@@ -851,7 +852,7 @@ struct BatchIo {
         copies.push_back({sc_base+i*(n/16),bank.owner->slice(bank.scales->data+first*(n/16),count*(n/16))});
         for(;i<end;++i){
           auto& dst=fresh[i].second->*member;
-          (*list)[j++]={reinterpret_cast<const std::uint32_t*>(q_base+i*(n/2)),
+          list[j++]={reinterpret_cast<const std::uint32_t*>(q_base+i*(n/2)),
             reinterpret_cast<const std::uint32_t*>(sc_base+i*(n/16)),
             static_cast<std::uint32_t*>(dst.w.codes),reinterpret_cast<std::uint32_t*>(const_cast<std::uint8_t*>(dst.w.block_scale)),
             dst.w.scale,bank.rows,bank.cols/64,n/8,read_global(*bank.global,fresh[i].first)};
@@ -863,8 +864,7 @@ struct BatchIo {
     enqueue(dw,&ExpertSlot::native_dw);
     if(uploader)uploader->upload_batch(copies,s);
     else for(const auto& c:copies)CUDA_CHECK(cudaMemcpyAsync(c.dst_dev,c.src.ptr(),c.src.bytes,cudaMemcpyHostToDevice,s));
-    pending.push_back(std::move(list));
-    descriptors.copy(pending.back()->data(),s);
+    staging.copy(descriptors,list.data(),s);
     repack_native_batch<<<dim3(grids(q_stride/4),unsigned(j)),k_threads,0,s>>>(descriptors.get(),j);launch_check();
     return bytes;
   }
@@ -897,6 +897,7 @@ struct NativeCache {
   // Keep pinned upload ring, workers and copy stream for the entire request.
   // Recreating two 64 MiB pinned buffers and worker pool 576 times is costly.
   gpu::Stream copy_stream;
+  DescriptorUpload staging;
   std::unique_ptr<PinnedUploader> uploader;
   std::unique_ptr<BatchIo> batch_io;
   void ensure_uploader(){
@@ -1046,7 +1047,6 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
   Device<ExpertRows> row_jobs(fused?batch_size:0);
   Device<int2> packed_map(opts.group_quant?size(chunk,batch_size):0);
   using Pair = __nv_bfloat162;
-  std::vector<std::unique_ptr<std::vector<ExpertRows>>> pending_rows;
   Device<B> head(size(rows,d)),
             inputs(product(size(chunk,d),batch_size)),tmp(product(size(chunk,2*fdim),batch_size)),
             activated(product(size(chunk,fdim),batch_size)),outputs(product(size(chunk,d),batch_size));
@@ -1067,13 +1067,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
   if(batch_size>1&&!resident_slots)for(int i=0;i<batch_size*(prefetch?2:1);++i)
     grouped_slots.push_back(std::make_unique<ExpertSlot>(d,fdim,true,true));
   std::vector<bool> grouped_used(grouped_slots.size(),false);
-  using Job=linear::nvfp4::GroupedJob;
-  struct Schedule { std::vector<Job> jobs;std::vector<std::int32_t> tile_offsets; };
-  // Descriptors remain alive until the layer's compute/copy drain, including
-  // pageable H2D staging and exception paths.
-  std::vector<std::unique_ptr<Schedule>> pending_descriptors;
-  Device<Job> job_device(batch_size>1?batch_size:0);
-  Device<std::int32_t> job_offsets(batch_size>1?batch_size+1:0);
+  Device<ExpertGemm> job_device(batch_size>1?1:0);
   S copy_stream=nullptr;
   PinnedUploader* uploader=nullptr;
   if(prefetch||opts.roofline_streaming){
@@ -1095,7 +1089,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
     if(uploader)uploader->drain();
     if(prefetch)gpu::drain_teardown(copy_stream);
     gpu::drain_teardown(s);
-    if(cache&&cache->batch_io)cache->batch_io->pending.clear();
+    if(cache)cache->staging.reset();
   });
   // Keep route assignments and scores on device, with one small host
   // transfer of all head/expert counts per layer for streamed weights.
@@ -1166,7 +1160,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
           if(fresh)fresh_bank.push_back({bank,slot});
           spans[j]={offsets[expert],offsets[expert+1]};
         }
-        const auto bytes=fresh_bank.empty()?0:cache->batch_io->load(gu,dw,fresh_bank,target,uploader);
+        const auto bytes=fresh_bank.empty()?0:cache->batch_io->load(gu,dw,fresh_bank,target,uploader,cache->staging);
         cache->dma_bytes+=bytes;if(bytes)++cache->dma_batches;
         if(fence){
           fence->ready.record(target);
@@ -1183,8 +1177,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
               {round.data(),std::size_t(batch_size)},chunk,opts.group_quant);
           if(!packed_rows)break;
           if(fused){
-            auto desc=std::make_unique<std::vector<ExpertRows>>(round.begin(),round.begin()+batch_size);
-            pending_rows.push_back(std::move(desc));row_jobs.copy(pending_rows.back()->data(),s);
+            cache->staging.copy(row_jobs,round.data(),s);
             if(opts.group_quant){
               map_expert_rows<<<count,k_threads,0,s>>>(row_jobs.get(),route.pair_token,route.pair_dst,
                   packed_map.get());
@@ -1197,9 +1190,7 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
             launch_check();
           }
           auto launch=[&](bool down){
-            auto desc=std::make_unique<Schedule>();
-            desc->jobs.resize(batch_size);
-            desc->tile_offsets.resize(batch_size+1);
+            ExpertGemm desc{};
             int jobs=0,tiles=0;
             linear::Coded packed_group{};
             if(opts.group_quant){
@@ -1220,16 +1211,14 @@ void routed_experts(const ArchConfig& a,const Safetensors& ws,const std::string&
                   linear::nvfp4::quantize(linear::Input::plain,x,n,kcols,
                       act_codes.get()+act_stride*j,s,0,nullptr,linear::Path::base);
               const auto& weight=down?batch[j]->native_dw.w:batch[j]->native_gu.w;
-              desc->jobs[jobs]={coded,weight,y};
-              desc->tile_offsets[jobs]=tiles;
+              desc.jobs[jobs]={coded,weight,y};
+              desc.tile_offsets[jobs]=tiles;
               tiles+=((n+127)/128)*((ncols+255)/256);
               ++jobs;
             }
-            desc->tile_offsets[jobs]=tiles;
-            pending_descriptors.push_back(std::move(desc));
-            auto& ready=*pending_descriptors.back();
-            job_device.copy(ready.jobs.data(),s);job_offsets.copy(ready.tile_offsets.data(),s);
-            linear::nvfp4::grouped_multiply(job_device.get(),job_offsets.get(),jobs,tiles,s);
+            desc.tile_offsets[jobs]=tiles;
+            cache->staging.copy(job_device,&desc,s,offsetof(ExpertGemm,jobs)+jobs*sizeof(desc.jobs[0]));
+            linear::nvfp4::grouped_multiply(job_device.get()->jobs,job_device.get()->tile_offsets,jobs,tiles,s);
           };
           launch(false);
           if(opts.group_quant){
